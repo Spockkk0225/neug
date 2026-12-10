@@ -14,6 +14,12 @@ runs:
   using: composite
   steps:
 
+  - name: Check compile definition scope
+    shell: bash
+    run: |
+      set -euo pipefail
+      ctest --test-dir "${GITHUB_WORKSPACE}/build" --output-on-failure --no-tests=error -R '^compile_definitions_scope$'
+
   - name: Run C++ Test
     shell: bash
     env:
@@ -26,7 +32,12 @@ runs:
       export TEST_PATH=${GITHUB_WORKSPACE}/tests
       cd ${GITHUB_WORKSPACE}/build
       ctest --output-on-failure -R storage_test -V
+      ctest --output-on-failure --no-tests=error -R '^art_index$' -V
+      ctest --output-on-failure --no-tests=error -R '^range_index_test$' -V
       ctest --output-on-failure -R transaction_test -V
+      ctest --output-on-failure --no-tests=error -R '^read_view_publication_test$' -V
+      ctest --output-on-failure --no-tests=error -R '^insert_visibility_test$' -V
+      ctest --output-on-failure --no-tests=error -R '^test_column$' -V
       ctest --output-on-failure -R csr_test -V
       ctest --output-on-failure -R edge_table_test -V
       ctest --output-on-failure -R graph_view_test -V
@@ -41,6 +52,10 @@ runs:
       ctest --output-on-failure -R logical_delete_test -V
       ctest --output-on-failure -R test_connection -V
       ctest --output-on-failure -R test_request -V
+      if grep -q '^BUILD_HTTP_SERVER:BOOL=ON$' CMakeCache.txt; then
+        ctest --output-on-failure --no-tests=error -R '^(test_service_http|test_service_httplib)$' -V
+      fi
+      ctest --output-on-failure --no-tests=error -R '^test_plan_parser_init$' -V
       ctest --output-on-failure -R test_indexer -V
       # test_db_svc links brpc/bthread and is not built on Windows.
       if [[ "$TEST_PLATFORM" != windows ]]; then
@@ -156,7 +171,6 @@ runs:
     shell: bash
     env:
       EXTENSIONS: ${{ inputs.extensions }}
-      TEST_PLATFORM: ${{ inputs.platform }}
     run: |
       set -euo pipefail
       export MODERN_GRAPH_DATA_DIR=${GITHUB_WORKSPACE}/example_dataset/modern_graph
@@ -164,19 +178,11 @@ runs:
       export FLEX_DATA_DIR=${GITHUB_WORKSPACE}/example_dataset/modern_graph
       export TEST_PATH=${GITHUB_WORKSPACE}/tests
       cd ${GITHUB_WORKSPACE}/build
-      if [[ ";$EXTENSIONS;" == *";parquet;"* ]]; then
-        ctest --output-on-failure -R '^(parquet_extension_test|parquet_carquet_.*)$'
-      fi
-      # CMake excludes httpfs, pattern_matching, and fts C++ suites on Windows
-      # because those test sources use POSIX APIs; parquet tests are built there.
-      if [[ "$TEST_PLATFORM" != windows && ";$EXTENSIONS;" == *";httpfs;"* ]]; then
-        ctest --output-on-failure -R httpfs_extension_test -V
-      fi
-      if [[ "$TEST_PLATFORM" != windows && ";$EXTENSIONS;" == *";pattern_matching;"* ]]; then
-        ctest --output-on-failure -R pattern_matching_extension_test -V
-      fi
-      if [[ "$TEST_PLATFORM" != windows && ";$EXTENSIONS;" == *";fts;"* ]]; then
-        ctest --output-on-failure -R fts_extension_test -V
-      fi
+      IFS=';' read -r -a extensions <<< "$EXTENSIONS"
+      for extension in "${extensions[@]}"; do
+        if [[ -n "$extension" ]]; then
+          ctest --output-on-failure -L "^extension_${extension}$" -V
+        fi
+      done
       export FLEX_DATA_DIR=${GITHUB_WORKSPACE}/example_dataset/tinysnb
       ctest --output-on-failure -R test_extension -V

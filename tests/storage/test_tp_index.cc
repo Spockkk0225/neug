@@ -16,11 +16,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,7 @@
 #include "neug/storages/module/module_factory.h"
 #include "neug/transaction/cow_graph_storage.h"
 #include "neug/transaction/cow_graph_workspace.h"
+#include "neug/transaction/mvcc_insert_transaction.h"
 #include "neug/transaction/snapshot_cow_write_transaction.h"
 #include "neug/transaction/snapshot_read_transaction.h"
 #include "neug/transaction/transaction_utils.h"
@@ -74,6 +77,51 @@ class CapturingWalWriter : public IWalWriter {
   std::vector<std::vector<char>> records;
 };
 
+class MaintenanceIndex : public ExampleIndex {
+ public:
+  inline static std::string fail_name;
+  bool optimized{false};
+  std::shared_ptr<bool> physically_added = std::make_shared<bool>(false);
+
+  result<OptimizeIndexStats> Optimize() override {
+    OptimizeIndexStats stats;
+    if (meta_->name == fail_name)
+      return tl::unexpected(Status::RuntimeError("injected optimize failure"));
+    if (optimized)
+      return stats;
+    if (*physically_added)
+      ++stats.skipped_count;
+    else
+      ++stats.indexed_count;
+    *physically_added = true;
+    optimized = stats.changed = true;
+    return stats;
+  }
+
+ protected:
+  std::unique_ptr<ExampleIndex> CreateClone() const override {
+    auto clone = std::make_unique<MaintenanceIndex>();
+    clone->optimized = optimized;
+    clone->physically_added = physically_added;
+    return clone;
+  }
+};
+
+class FailingInsertIndex : public ExampleIndex {
+ public:
+  inline static bool fail_append = false;
+
+ protected:
+  Status AppendImpl(index_id_t id, const IndexValues& values) override {
+    RETURN_IF_NOT_OK(ExampleIndex::AppendImpl(id, values));
+    return fail_append ? Status::RuntimeError("injected index append failure")
+                       : Status::OK();
+  }
+  std::unique_ptr<ExampleIndex> CreateClone() const override {
+    return std::make_unique<FailingInsertIndex>();
+  }
+};
+
 class StubPlanner : public IGraphPlanner {
  public:
   std::string type() const override { return "stub"; }
@@ -94,6 +142,12 @@ class TPIndexTest : public ::testing::Test {
         kExampleIndexType, [] { return std::make_unique<ExampleIndex>(); });
     ModuleFactory::instance().Register(
         kVecIndexType, [] { return std::make_unique<VecIndex>(); });
+    ModuleFactory::instance().Register("maintenance_index", [] {
+      return std::make_unique<MaintenanceIndex>();
+    });
+    ModuleFactory::instance().Register("failing_insert_index", [] {
+      return std::make_unique<FailingInsertIndex>();
+    });
   }
 
   void SetUp() override {
@@ -105,6 +159,7 @@ class TPIndexTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    MaintenanceIndex::fail_name.clear();
     snapshot_store_.reset();
     ap_.reset();
     workspace_.reset();
@@ -391,6 +446,125 @@ class TPIndexTest : public ::testing::Test {
   VersionManager version_manager_;
   CapturingWalWriter wal_writer_;
 };
+
+TEST_F(TPIndexTest, InsertOnlyIndexUndoOnWalFailureAndSnapshotFiltering) {
+  CreatePersonTableAP();
+  ASSERT_TRUE(CreateIndex("idx_person_age", "Person", "age"));
+  auto meta = PersonAgeIndexMeta(*ap_, "second_age");
+  meta->type = "failing_insert";
+  ASSERT_TRUE(ap_->CreateIndex(std::move(meta)));
+  const auto label = graph_->schema().get_vertex_label_id("Person");
+  InsertCapacityRequest capacity;
+  capacity.AddVertex("Person", Value::INT64(100),
+                     {Value::STRING("new"), Value::INT32(30)});
+  capacity.Grow(*graph_);
+  StartSnapshotStore();
+  auto old_read = NewSnapshotReadTransaction();
+  StorageReadInterface old_reader(old_read.view(), old_read.timestamp());
+  auto insert = [&](int64_t key) {
+    const auto ts = version_manager_.acquire_insert_timestamp();
+    MvccInsertTransaction txn(SnapshotGuard(*snapshot_store_), allocator_,
+                              wal_writer_, version_manager_, ts);
+    vid_t vid;
+    EXPECT_TRUE(txn.AddVertex(label, Value::INT64(key),
+                              {Value::STRING("new"), Value::INT32(30)}, vid));
+    return txn.Commit();
+  };
+  FailingInsertIndex::fail_append = true;
+  EXPECT_FALSE(insert(100));
+  FailingInsertIndex::fail_append = false;
+  EXPECT_TRUE(wal_writer_.records.empty());
+  EXPECT_TRUE(SearchPersonNamesInCurrent(30).empty());
+  wal_writer_.failure = CapturingWalWriter::Failure::kPreWrite;
+  EXPECT_FALSE(insert(100));
+  EXPECT_TRUE(wal_writer_.records.empty());
+  EXPECT_TRUE(SearchPersonNamesInCurrent(30).empty());
+  wal_writer_.failure = CapturingWalWriter::Failure::kNone;
+  EXPECT_TRUE(insert(100));
+  EXPECT_TRUE(SearchPersonNames(old_reader, 30).empty());
+  EXPECT_EQ(SearchPersonNamesInCurrent(30), std::vector<std::string>{"new"});
+  auto current = NewSnapshotReadTransaction();
+  StorageReadInterface reader(current.view(), current.timestamp());
+  EXPECT_EQ(SearchPersonNames(reader, 30, "second_age"),
+            std::vector<std::string>{"new"});
+  current.Commit();
+  old_read.Commit();
+}
+
+TEST_F(TPIndexTest, OptimizeIndexesAtomicFailureRetryAndWalReplay) {
+  CreatePersonTableAP();
+  for (const auto& name : {"a", "b"}) {
+    auto meta = PersonAgeIndexMeta(*ap_, name);
+    meta->type = "maintenance";
+    ASSERT_TRUE(ap_->CreateIndex(std::move(meta)));
+  }
+  StartSnapshotStore();
+  auto replay_graph = snapshot_store_->CurrentSnapshot().Clone();
+  SnapshotGuard before(*snapshot_store_);
+  const auto planning = before.get().planning_generation();
+  auto is_optimized = [](const PropertyGraph& graph, const std::string& name) {
+    auto index = graph.index_manager().GetIndexByName(name);
+    return dynamic_cast<MaintenanceIndex*>(index.value())->optimized;
+  };
+  MaintenanceIndex::fail_name = "b";
+  {
+    auto txn = NewSnapshotCowWriteTransaction();
+    auto storage = txn.OpenStorage();
+    auto result = storage.OptimizeIndexes({});
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.error().ToString().find("b"), std::string::npos);
+    txn.Abort();
+  }
+  EXPECT_TRUE(wal_writer_.records.empty());
+  EXPECT_FALSE(is_optimized(before.get().graph(), "a"));
+  EXPECT_FALSE(is_optimized(before.get().graph(), "b"));
+  MaintenanceIndex::fail_name.clear();
+  // Even after every index finishes, WAL failure must publish none of them.
+  wal_writer_.failure = CapturingWalWriter::Failure::kPreWrite;
+  {
+    auto txn = NewSnapshotCowWriteTransaction();
+    auto storage = txn.OpenStorage();
+    ASSERT_TRUE(storage.OptimizeIndexes({}));
+    EXPECT_FALSE(txn.Commit());
+  }
+  wal_writer_.failure = CapturingWalWriter::Failure::kNone;
+  {
+    auto txn = NewSnapshotCowWriteTransaction();
+    auto storage = txn.OpenStorage();
+    auto results = storage.OptimizeIndexes({});
+    ASSERT_TRUE(results);
+    ASSERT_EQ(results->size(), 2);
+    for (const auto& row : *results) {
+      EXPECT_EQ(row.stats.indexed_count, 0);
+      EXPECT_EQ(row.stats.skipped_count, 1);
+    }
+    Commit(txn);
+  }
+  SnapshotGuard after(*snapshot_store_);
+  EXPECT_EQ(after.get().planning_generation(), planning);
+  for (const auto& name : {"a", "b"}) {
+    EXPECT_FALSE(is_optimized(before.get().graph(), name));
+    EXPECT_TRUE(is_optimized(after.get().graph(), name));
+  }
+  ASSERT_EQ(wal_writer_.records.size(), 1);
+  const auto& wal = wal_writer_.records.back();
+  const auto* header = reinterpret_cast<const WalHeader*>(wal.data());
+  ReplayCowGraphWal(*replay_graph, header->timestamp,
+                    const_cast<char*>(wal.data() + sizeof(WalHeader)),
+                    header->length, allocator_);
+  EXPECT_TRUE(is_optimized(*replay_graph, "a"));
+  EXPECT_TRUE(is_optimized(*replay_graph, "b"));
+  {
+    auto txn = NewSnapshotCowWriteTransaction();
+    auto storage = txn.OpenStorage();
+    auto results = storage.OptimizeIndexes({});
+    ASSERT_TRUE(results);
+    for (const auto& row : *results)
+      EXPECT_FALSE(row.stats.changed);
+    Commit(txn);
+  }
+  EXPECT_EQ(wal_writer_.records.size(), 1);
+}
 
 TEST_F(TPIndexTest, CreateIndexEmptyGraphAndDuplicateName) {
   CreatePersonTableTP();
@@ -753,6 +927,64 @@ TEST_F(TPIndexTest, APCreateVecColumnAndTPUpdateMaintainsVecIndexSearch) {
   auto committed_result = SearchVectorInCurrent({11.5f, 12.5f});
   ASSERT_EQ(committed_result.size(), 1);
   EXPECT_EQ(committed_result.front().vid, first_vid);
+}
+
+TEST_F(TPIndexTest, VecIndexConcurrentAppendAndSearch) {
+  CreateVectorTableAP();
+  auto created = CreateVecIndexAP("idx_vector_embedding");
+  ASSERT_TRUE(created) << created.error().ToString();
+  auto* index = created.value();
+  // Allocate/populate payloads before sharing the index, as required by its
+  // append contract. Use distinct VIDs for the concurrent append writers.
+  constexpr int kWriters = 4;
+  constexpr int kRows = 128;
+  std::vector<vid_t> vids;
+  for (int i = 0; i < kRows; ++i) {
+    vids.push_back(AddVectorAP(i, float(i), 0.0f));
+  }
+  const auto type = DataType::Array(DataType::FLOAT, 2);
+  std::atomic<int> ready{0};
+  std::atomic<bool> start{false};
+  std::vector<std::thread> threads;
+  auto wait = [&] {
+    ready.fetch_add(1);
+    while (!start.load()) {
+      std::this_thread::yield();
+    }
+  };
+  for (int worker = 0; worker < kWriters; ++worker) {
+    threads.emplace_back([&, worker] {
+      wait();
+      for (int i = worker; i < kRows; i += kWriters) {
+        auto value =
+            Value::ARRAY(type, {Value::FLOAT(float(i)), Value::FLOAT(0)});
+        EXPECT_TRUE(index->Upsert(vids[i], IndexValues{value}, false).ok());
+      }
+    });
+  }
+  threads.emplace_back([&] {
+    wait();
+    for (int i = 0; i < kRows; ++i) {
+      VecIndexQueryParams params({float(i), 0.0f});
+      auto found = index->Search(params);
+      ASSERT_TRUE(found);
+      ASSERT_EQ(found->size(), 1);
+      EXPECT_EQ(found->front().vid, vids[i]);
+      EXPECT_EQ(found->front().score, 0.0);
+    }
+  });
+  while (ready.load() != kWriters + 1) {
+    std::this_thread::yield();
+  }
+  start.store(true);
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  VecIndexQueryParams params({float(kRows - 1), 0.0f});
+  auto found = index->Search(params);
+  ASSERT_TRUE(found);
+  ASSERT_EQ(found->size(), 1);
+  EXPECT_EQ(found->front().vid, vids.back());
 }
 
 TEST_F(TPIndexTest, AbortedVectorVertexDeletePreservesReadSnapshot) {

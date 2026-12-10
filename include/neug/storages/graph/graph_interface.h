@@ -366,6 +366,9 @@ class NEUG_API StorageReadInterface : virtual public IStorageInterface {
   }
 
   /** @brief Get all registered indexes. */
+  result<std::vector<ShowIndexStats>> ShowIndexes(
+      const IndexOptions& options) const;
+
   result<std::vector<StorageIndex*>> GetAllIndexes() const {
     return view_.GetAllIndexes();
   }
@@ -388,8 +391,7 @@ class NEUG_API StorageReadInterface : virtual public IStorageInterface {
    * @return Vertex IDs matching the index query, or an error.
    */
   result<std::vector<SearchResult>> IndexSearch(
-      const std::string& unique_index_name,
-      const IndexQueryParams& params) const;
+      const std::string& unique_index_name, IndexQueryParams& params) const;
 
  protected:
   const GraphView& view_;
@@ -585,6 +587,11 @@ class StorageUpdateInterface : public StorageReadInterface,
   virtual Status AddGraphEntry(const std::string& name,
                                const ProjectedGraphEntry& entry) = 0;
   virtual Status DropGraphEntry(const std::string& name) = 0;
+  virtual result<std::vector<OptimizeIndexResult>> OptimizeIndexes(
+      const IndexOptions& options) {
+    return tl::unexpected(Status(StatusCode::ERR_NOT_SUPPORTED,
+                                 "Index optimization is not supported"));
+  }
 
   bool readable() const override { return true; }
   bool writable() const override { return true; }

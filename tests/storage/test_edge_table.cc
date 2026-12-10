@@ -14,7 +14,9 @@
  */
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #ifdef _WIN32
 #include <process.h>
@@ -26,7 +28,9 @@
 #include "neug/storages/allocators.h"
 #include "neug/storages/checkpoint_manager.h"
 #include "neug/storages/csr/csr_view_utils.h"
+#include "neug/storages/csr/mutable_csr.h"
 #include "neug/storages/graph/edge_table.h"
+#include "neug/storages/graph/graph_view.h"
 #include "neug/storages/loader/loader_utils.h"
 #include "neug/storages/module_descriptor.h"
 #include "unittest/utils.h"
@@ -256,6 +260,265 @@ class EdgeTableTest : public ::testing::Test {
   }
 };
 
+// Observe both directions without a production counter or timing assertion.
+class CountingIntCsr : public MutableCsr<int32_t> {
+ public:
+  void compact() override {
+    ++compact_calls;
+    if (std::exchange(fail_next_compaction, false)) {
+      throw std::runtime_error("injected compaction failure");
+    }
+    MutableCsr<int32_t>::compact();
+  }
+  void batch_sort_by_edge_data(timestamp_t ts) override {
+    ++sort_calls;
+    MutableCsr<int32_t>::batch_sort_by_edge_data(ts);
+  }
+  int compact_calls = 0;
+  int sort_calls = 0;
+  bool fail_next_compaction = false;
+};
+
+TEST_F(EdgeTableTest, CopySkipsBothCsrsButSortAndOrdinaryWritesCompact) {
+  auto ckp = make_checkpoint(workspace());
+  InitIndexers(*ckp, 4, 4);
+  ConstructEdgeTable(src_label_, dst_label_, edge_label_int_);
+  edge_table->Init(ckp, MemoryLevel::kInMemory);
+  auto out = std::make_unique<CountingIntCsr>();
+  auto in = std::make_unique<CountingIntCsr>();
+  auto* oe = out.get();
+  auto* ie = in.get();
+  out->Open(*ckp, ModuleDescriptor(), MemoryLevel::kInMemory);
+  in->Open(*ckp, ModuleDescriptor(), MemoryLevel::kInMemory);
+  edge_table->SetOutCsr(std::move(out));
+  edge_table->SetInCsr(std::move(in));
+  edge_table->EnsureCapacity(4, 4);
+  // Injected modules have unknown provenance and must first be normalized.
+  edge_table->Compact(std::nullopt);
+  oe->compact_calls = ie->compact_calls = 0;
+  auto chunks = convert_to_data_chunks(
+      {split_column_to_chunks(std::vector<int64_t>{0, 0}, 1),
+       split_column_to_chunks(std::vector<int64_t>{1, 2}, 1),
+       split_column_to_chunks(std::vector<int32_t>{30, 10}, 1)});
+  BatchInsert(std::move(chunks));
+  edge_table->Compact(std::nullopt);
+  EXPECT_EQ(oe->compact_calls, 0);
+  EXPECT_EQ(ie->compact_calls, 0);
+  edge_table->Compact(std::string("data"));
+  EXPECT_EQ(oe->compact_calls, 1);
+  EXPECT_EQ(ie->compact_calls, 1);
+  EXPECT_EQ(oe->sort_calls, 1);
+  EXPECT_EQ(ie->sort_calls, 1);
+  auto edges = edge_table->get_outgoing_view(0).get_edges(0);
+  EXPECT_EQ(edge_table->get_edge_data_accessor(0).get_typed_data<int32_t>(
+                edges.begin()),
+            10);
+
+  Allocator alloc(MemoryLevel::kInMemory, allocator_dir_);
+  auto check_compaction = [&](int calls) {
+    edge_table->Compact(std::nullopt);
+    EXPECT_EQ(oe->compact_calls, calls);
+    EXPECT_EQ(ie->compact_calls, calls);
+    edge_table->Compact(std::nullopt);
+    EXPECT_EQ(oe->compact_calls, calls);
+    EXPECT_EQ(ie->compact_calls, calls);
+  };
+  edge_table->AddEdge(1, 2, {Value::INT32(40)}, 5, alloc, true);
+  // A later timestamp-zero append cannot erase an inherited ordinary write.
+  edge_table->BatchAddEdges({3}, {0}, {{Value::INT32(99)}});
+  check_compaction(2);
+  EXPECT_EQ(
+      edge_table->get_outgoing_view(0).get_edges(1).begin().get_timestamp(), 0);
+  EdgeTableView view(*edge_table);
+  view.AddEdge(2, 3, {Value::INT32(50)}, 6, alloc, true);
+  check_compaction(3);
+  edge_table->UpdateEdgeProperty(1, 2, 0, 1, 0, Value::INT32(60), 7);
+  check_compaction(4);
+  edge_table->DeleteEdge(2, 3, 0, 0, 8);
+  check_compaction(5);
+  edge_table->BatchDeleteEdges(std::vector<vid_t>{1}, std::vector<vid_t>{2});
+  check_compaction(6);
+  edge_table->BatchDeleteEdges(std::vector<std::pair<vid_t, int32_t>>{{0, 0}},
+                               std::vector<std::pair<vid_t, int32_t>>{{2, 0}});
+  check_compaction(7);
+  edge_table->BatchDeleteVertices({0, 3}, {});
+  check_compaction(8);
+  EXPECT_EQ(edge_table->EdgeNum(), 0);
+  edge_table->AddEdge(3, 1, {Value::INT32(70)}, 9, alloc, true);
+  check_compaction(9);
+  edge_table->DeleteVertex(true, 3, 10);
+  check_compaction(10);
+  EXPECT_EQ(edge_table->EdgeNum(), 0);
+  edge_table->AddEdge(0, 1, {Value::INT32(80)}, 11, alloc, true);
+  ie->fail_next_compaction = true;
+  EXPECT_THROW(edge_table->Compact(std::nullopt), std::runtime_error);
+  EXPECT_EQ(oe->compact_calls, 11);
+  EXPECT_EQ(ie->compact_calls, 11);
+  // Failure after the outgoing scan must not clear the pending incoming scan.
+  check_compaction(12);
+  EXPECT_EQ(
+      edge_table->get_incoming_view(0).get_edges(1).begin().get_timestamp(), 0);
+}
+
+TEST_F(EdgeTableTest, NormalizationStateSurvivesCloneMoveSwapAndModuleReuse) {
+  auto ckp = make_checkpoint(workspace());
+  auto es = schema_.get_edge_schema(src_label_, dst_label_, edge_label_int_);
+  const auto key = EdgeTable::ScalarKey("person", "create1", "comment",
+                                        "csr_needs_compaction");
+  auto expect_state = [&](const EdgeTable& table, bool expected) {
+    CheckpointManifest next(20), previous(10);
+    table.ReuseCheckpointModules(*ckp, next, previous);
+    EXPECT_EQ(next.GetScalarAs<bool>(key), std::optional<bool>(expected));
+  };
+  EdgeTable clean(es);
+  clean.Init(ckp, MemoryLevel::kInMemory);
+  clean.EnsureCapacity(2, 2);
+  clean.BatchAddEdges({0}, {1}, {{Value::INT32(10)}});
+  expect_state(clean, false);
+  auto dirty = clean.Clone();
+  dirty.DetachOutCsr();
+  dirty.DetachInCsr();
+  Allocator alloc(MemoryLevel::kInMemory, allocator_dir_);
+  dirty.AddEdge(1, 0, {Value::INT32(20)}, 5, alloc, true);
+  expect_state(clean, false);
+  expect_state(dirty, true);
+  auto clone = dirty.Clone();
+  expect_state(clone, true);
+  EdgeTable moved(std::move(clone));
+  expect_state(moved, true);
+  EdgeTable assigned(es);
+  assigned = std::move(moved);
+  expect_state(assigned, true);
+  clean.Swap(assigned);
+  expect_state(clean, true);
+  expect_state(assigned, false);
+}
+
+TEST_F(EdgeTableTest,
+       NormalizationStatePersistsAndLegacyFallbackIsConservative) {
+  for (auto label : {edge_label_int_, edge_label_str_int_}) {
+    for (bool dirty : {false, true}) {
+      SCOPED_TRACE(label);
+      SCOPED_TRACE(dirty);
+      auto ckp = make_checkpoint(workspace());
+      auto es = schema_.get_edge_schema(src_label_, dst_label_, label);
+      EdgeTable table(es);
+      table.Init(ckp, MemoryLevel::kInMemory);
+      table.EnsureCapacity(2, 2, 10);
+      std::vector<Value> data =
+          label == edge_label_int_
+              ? std::vector<Value>{Value::INT32(10)}
+              : std::vector<Value>{Value::STRING("a"), Value::INT32(10)};
+      table.BatchAddEdges({0}, {1}, {data});
+      Allocator alloc(MemoryLevel::kInMemory, allocator_dir_);
+      if (dirty) {
+        table.AddEdge(1, 0, data, 5, alloc, true);
+      }
+      CheckpointManifest manifest(10);
+      ModuleBroker store;
+      table.DisassembleTo(store, manifest, *ckp);
+      store.Dump(*ckp, manifest);
+      manifest.Save(ckp->manifest_path());
+      CheckpointManifest loaded;
+      loaded.Load(ckp->manifest_path());
+      const auto key =
+          EdgeTable::ScalarKey(es->src_label_name, es->edge_label_name,
+                               es->dst_label_name, "csr_needs_compaction");
+      EXPECT_EQ(loaded.GetScalarAs<bool>(key), std::optional<bool>(dirty));
+      auto check_reopen = [&](const CheckpointManifest& input,
+                              bool expected_dirty) {
+        ModuleBroker opened;
+        opened.Open(*ckp, input, MemoryLevel::kInMemory);
+        auto reopened =
+            EdgeTable::OpenFrom(ckp, es, opened, input, MemoryLevel::kInMemory);
+        CheckpointManifest reused(20);
+        reopened.ReuseCheckpointModules(*ckp, reused, input);
+        EXPECT_EQ(reused.GetScalarAs<bool>(key),
+                  std::optional<bool>(expected_dirty));
+        EXPECT_TRUE(reused.HasModule(EdgeTable::KeyOutCsr(
+            es->src_label_name, es->edge_label_name, es->dst_label_name)));
+        reopened.DetachOutCsr();
+        reopened.DetachInCsr();
+        reopened.Compact(std::nullopt);
+        CheckpointManifest normalized;
+        reopened.ReuseCheckpointModules(*ckp, normalized, reused);
+        EXPECT_EQ(normalized.GetScalarAs<bool>(key),
+                  std::optional<bool>(false));
+        EXPECT_EQ(reopened.EdgeNum(), dirty ? 2 : 1);
+        if (dirty) {
+          EXPECT_EQ(reopened.get_outgoing_view(0)
+                        .get_edges(1)
+                        .begin()
+                        .get_timestamp(),
+                    0);
+        }
+      };
+      check_reopen(loaded, dirty);
+      // Recreate an older manifest that lacks the optional state scalar.
+      for (uint64_t base : {0, 10}) {
+        CheckpointManifest legacy(base);
+        for (const auto& [module_key, desc] : loaded.Modules()) {
+          legacy.SetModule(module_key, desc);
+        }
+        legacy.SetScalar(
+            EdgeTable::ScalarKey(es->src_label_name, es->edge_label_name,
+                                 es->dst_label_name, "capacity"),
+            "10");
+        legacy.SetScalar(
+            EdgeTable::ScalarKey(es->src_label_name, es->edge_label_name,
+                                 es->dst_label_name, "table_idx"),
+            dirty ? "2" : "1");
+        // Only a zero generation AND zero base can infer clean legacy data;
+        // exercise that initial-checkpoint fallback only with batch data.
+        if (base != 0 || ckp->id() != 0 || !dirty) {
+          check_reopen(legacy, base != 0 || ckp->id() != 0);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(EdgeTableTest, LegacyGenerationWithoutBaseTimestampStillCompacts) {
+  auto staging = workspace().CreateStaging();
+  CheckpointManifest empty;
+  empty.SetSchema(Schema());
+  staging.checkpoint()->SetManifest(std::move(empty));
+  staging.Publish();
+  auto ckp = make_checkpoint(workspace());
+  ASSERT_NE(ckp->id(), 0);
+  auto es = schema_.get_edge_schema(src_label_, dst_label_, edge_label_int_);
+  EdgeTable table(es);
+  table.Init(ckp, MemoryLevel::kInMemory);
+  table.EnsureCapacity(2, 2);
+  Allocator alloc(MemoryLevel::kInMemory, allocator_dir_);
+  table.AddEdge(0, 1, {Value::INT32(10)}, 5, alloc, true);
+  ModuleBroker store;
+  CheckpointManifest dumped;
+  table.DisassembleTo(store, dumped, *ckp);
+  store.Dump(*ckp, dumped);
+  // v1 migration retains the generation but supplies no base timestamp.
+  CheckpointManifest legacy;
+  for (const auto& [key, desc] : dumped.Modules()) {
+    legacy.SetModule(key, desc);
+  }
+  ModuleBroker opened;
+  opened.Open(*ckp, legacy, MemoryLevel::kInMemory);
+  auto reopened =
+      EdgeTable::OpenFrom(ckp, es, opened, legacy, MemoryLevel::kInMemory);
+  CheckpointManifest reused;
+  reopened.ReuseCheckpointModules(*ckp, reused, legacy);
+  EXPECT_EQ(reused.GetScalarAs<bool>(EdgeTable::ScalarKey(
+                "person", "create1", "comment", "csr_needs_compaction")),
+            std::optional<bool>(true));
+  reopened.DetachOutCsr();
+  reopened.DetachInCsr();
+  reopened.Compact(std::nullopt);
+  EXPECT_EQ(reopened.get_outgoing_view(0).get_edges(0).begin().get_timestamp(),
+            0);
+  EXPECT_EQ(reopened.get_incoming_view(0).get_edges(1).begin().get_timestamp(),
+            0);
+}
+
 TEST_F(EdgeTableTest, EdgeNumUsesStoredDirection) {
   auto ckp = make_checkpoint(workspace());
   InitIndexers(*ckp, 2, 2);
@@ -294,6 +557,134 @@ TEST_F(EdgeTableTest, EdgeNumUsesStoredDirection) {
     EXPECT_EQ(neighbor.get_vertex(), 1);
     ++neighbor;
     EXPECT_TRUE(neighbor == neighbors.end());
+  }
+}
+
+TEST_F(EdgeTableTest, DeleteCleansHalfEdgeWithoutDeletingOccupiedSingleSlot) {
+  auto ckp = make_checkpoint(workspace());
+  auto schema = std::make_shared<EdgeSchema>(
+      *schema_.get_edge_schema(src_label_, dst_label_, edge_label_int_));
+  schema->oe_strategy = EdgeStrategy::kSingle;
+  schema->ie_strategy = EdgeStrategy::kMultiple;
+  EdgeTable table(schema);
+  table.Init(ckp, MemoryLevel::kInMemory);
+  table.EnsureCapacity(4, 4);
+  Allocator alloc(MemoryLevel::kInMemory, "");
+  EdgeTableView view(table);
+  EdgeInsertOffsets original, partial;
+  view.AddEdge(0, 1, {Value::INT32(10)}, 1, alloc, false, &original);
+  // Incoming is appended first; outgoing rejects its occupied single slot.
+  EXPECT_THROW(
+      view.AddEdge(0, 2, {Value::INT32(20)}, 2, alloc, false, &partial),
+      std::exception);
+  EXPECT_GE(partial.incoming, 0);
+  EXPECT_EQ(partial.outgoing, INVALID_EDGE_OFFSET);
+  auto pending = table.get_incoming_view(2).get_edges(2);
+  ASSERT_TRUE(pending.begin() != pending.end());
+  table.DeleteEdge(0, 2, partial.outgoing, partial.incoming, 2);
+  table.DeleteEdge(0, 2, partial.outgoing, partial.incoming, MAX_TIMESTAMP);
+  auto removed = table.get_incoming_view(2).get_edges(2);
+  EXPECT_TRUE(removed.begin() == removed.end());
+  auto preserved = table.get_outgoing_view(2).get_edges(0);
+  ASSERT_TRUE(preserved.begin() != preserved.end());
+  EXPECT_EQ(preserved.begin().get_vertex(), 1);
+  EXPECT_EQ(preserved.begin().get_timestamp(), 1);
+  EXPECT_EQ(table.EdgeNum(), 1u);
+
+  // Reuse becomes possible only after deleting the original single slot.
+  table.DeleteEdge(0, 1, original.outgoing, original.incoming, 1);
+  table.AddEdge(0, 2, {Value::INT32(30)}, 3, alloc, false);
+  table.DeleteEdge(0, 2, INVALID_EDGE_OFFSET, INVALID_EDGE_OFFSET, 3);
+  EXPECT_THROW(table.DeleteEdge(0, 2, 1, INVALID_EDGE_OFFSET, 3),
+               std::exception);
+  EXPECT_THROW(table.DeleteEdge(0, 2, -2, INVALID_EDGE_OFFSET, 3),
+               std::exception);
+  EXPECT_EQ(table.EdgeNum(), 1u);
+  auto replacement = table.get_outgoing_view(3).get_edges(0);
+  ASSERT_TRUE(replacement.begin() != replacement.end());
+  EXPECT_EQ(replacement.begin().get_timestamp(), 3);
+}
+
+TEST_F(EdgeTableTest, DeleteParallelEdgesSupportsSingleDirectionStorage) {
+  auto ckp = make_checkpoint(workspace());
+  Allocator alloc(MemoryLevel::kInMemory, "");
+  for (const auto& [outgoing, incoming] :
+       {std::pair{EdgeStrategy::kNone, EdgeStrategy::kMultiple},
+        std::pair{EdgeStrategy::kMultiple, EdgeStrategy::kNone},
+        std::pair{EdgeStrategy::kMultiple, EdgeStrategy::kMultiple}}) {
+    auto schema = std::make_shared<EdgeSchema>(
+        *schema_.get_edge_schema(src_label_, dst_label_, edge_label_empty_));
+    schema->oe_strategy = outgoing;
+    schema->ie_strategy = incoming;
+    EdgeTable table(schema);
+    table.Init(ckp, MemoryLevel::kInMemory);
+    table.EnsureCapacity(4, 4);
+    EdgeTableView view(table);
+    table.AddEdge(0, 1, {}, 1, alloc, false);
+    std::vector<EdgeInsertOffsets> offsets(20);
+    for (auto& position : offsets) {
+      view.AddEdge(0, 1, {}, 2, alloc, false, &position);
+      EXPECT_EQ(position.incoming >= 0, incoming != EdgeStrategy::kNone);
+      EXPECT_EQ(position.outgoing >= 0, outgoing != EdgeStrategy::kNone);
+    }
+    table.AddEdge(0, 1, {}, 3, alloc, false);
+    table.DeleteEdge(0, 1, offsets.front().outgoing, offsets.front().incoming,
+                     2);
+    EXPECT_EQ(table.EdgeNum(),
+              21u);  // Only this position, not all parallel edges.
+    for (const auto& position : offsets) {
+      table.DeleteEdge(0, 1, position.outgoing, position.incoming, 2);
+      table.DeleteEdge(0, 1, position.outgoing, position.incoming,
+                       MAX_TIMESTAMP);
+    }
+    EXPECT_EQ(table.EdgeNum(), 2u);
+    auto csr = outgoing == EdgeStrategy::kNone ? table.get_incoming_view(3)
+                                               : table.get_outgoing_view(3);
+    auto edges = csr.get_edges(outgoing == EdgeStrategy::kNone ? 1 : 0);
+    size_t count = 0;
+    for (auto it = edges.begin(); it != edges.end(); ++it) {
+      EXPECT_NE(it.get_timestamp(), 2u);
+      ++count;
+    }
+    EXPECT_EQ(count, 2u);
+  }
+}
+
+TEST_F(EdgeTableTest, DeleteSerializesWithConcurrentAdjacencyGrowth) {
+  auto ckp = make_checkpoint(workspace());
+  EdgeTable table(
+      schema_.get_edge_schema(src_label_, dst_label_, edge_label_empty_));
+  table.Init(ckp, MemoryLevel::kInMemory);
+  table.EnsureCapacity(4, 4);
+  Allocator first_alloc(MemoryLevel::kInMemory, "");
+  Allocator second_alloc(MemoryLevel::kInMemory, "");
+  EdgeTableView view(table);
+  std::vector<EdgeInsertOffsets> offsets(20);
+  for (auto& position : offsets) {
+    view.AddEdge(0, 1, {}, 1, first_alloc, false, &position);
+  }
+  std::thread inserter([&] {
+    for (int i = 0; i < 1000; ++i) {
+      table.AddEdge(0, 1, {}, 2, second_alloc, false);
+    }
+  });
+  for (int i = 0; i < 100; ++i) {
+    for (const auto& position : offsets) {
+      table.DeleteEdge(0, 1, position.outgoing, position.incoming, 1);
+    }
+  }
+  inserter.join();
+  EXPECT_EQ(table.EdgeNum(), 1000u);
+  for (bool incoming : {false, true}) {
+    auto csr =
+        incoming ? table.get_incoming_view(2) : table.get_outgoing_view(2);
+    auto edges = csr.get_edges(incoming ? 1 : 0);
+    size_t count = 0;
+    for (auto it = edges.begin(); it != edges.end(); ++it) {
+      EXPECT_EQ(it.get_timestamp(), 2u);
+      ++count;
+    }
+    EXPECT_EQ(count, 1000u);
   }
 }
 
@@ -1267,8 +1658,8 @@ TEST_F(EdgeTableTest, TestUpdateEdgePropertyAfterDeletionBundled) {
   auto ie_view = this->edge_table->get_incoming_view(neug::MAX_TIMESTAMP);
   auto oes = oe_view.get_edges(src);
   auto ies = ie_view.get_edges(dst);
-  int32_t e1_oe = -1;
-  int32_t e1_ie = -1;
+  int32_t e1_oe = INVALID_EDGE_OFFSET;
+  int32_t e1_ie = INVALID_EDGE_OFFSET;
   for (auto it = oes.begin(); it != oes.end(); ++it) {
     if (it.get_timestamp() == 1) {
       e1_oe = static_cast<int32_t>(

@@ -82,6 +82,11 @@ class Schema;
 namespace execution {
 
 void PlanParser::init() {
+  // Built-in operator builders have process lifetime, even across DB reopens.
+  std::call_once(init_flag_, [this] { init_impl(); });
+}
+
+void PlanParser::init_impl() {
   register_operator_builder(std::make_unique<ops::ScanOprBuilder>());
   register_operator_builder(std::make_unique<ops::IndexScanOprBuilder>());
 
@@ -477,6 +482,9 @@ static void parse_params_type_impl(const physical::PhysicalPlan& plan,
         const auto& triplet = predicate.or_predicates(0).predicates(0);
         expression_parse(triplet.expression(), params_type);
       }
+      for (const auto& predicate : scan_opr.range_index().predicates()) {
+        expression_parse(predicate, params_type);
+      }
       break;
     }
     case physical::PhysicalOpr_Operator::OpKindCase::kIndexScan: {
@@ -543,6 +551,11 @@ static void parse_params_type_impl(const physical::PhysicalPlan& plan,
         expression_parse(
             path_expand_opr.base().edge_expand().params().predicate(),
             params_type);
+      }
+      if (path_expand_opr.base().get_v().has_params() &&
+          path_expand_opr.base().get_v().params().has_predicate()) {
+        expression_parse(path_expand_opr.base().get_v().params().predicate(),
+                         params_type);
       }
       break;
     }

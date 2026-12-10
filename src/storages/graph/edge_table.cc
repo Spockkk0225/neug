@@ -436,6 +436,7 @@ void EdgeTable::Init(std::shared_ptr<Checkpoint> ckp, MemoryLevel level) {
     table_ = std::make_unique<Table>(meta_->property_names, meta_->properties);
   }
   table_->Init(*ckp_, level);
+  csr_needs_compaction_.store(false, std::memory_order_relaxed);
 }
 
 std::string expectedCsrType(const EdgeSchema& meta, bool is_in) {
@@ -468,11 +469,13 @@ void validateCsrSlot(std::shared_ptr<const EdgeSchema> meta, const CsrBase* csr,
 
 void EdgeTable::SetInCsr(std::unique_ptr<CsrBase> csr) {
   validateCsrSlot(meta_, csr.get(), /*is_in=*/true);
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   in_csr_ = std::move(csr);
 }
 
 void EdgeTable::SetOutCsr(std::unique_ptr<CsrBase> csr) {
   validateCsrSlot(meta_, csr.get(), /*is_in=*/false);
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   out_csr_ = std::move(csr);
 }
 
@@ -485,6 +488,7 @@ EdgeTable::EdgeTable(EdgeTable&& edge_table)
   table_ = std::move(edge_table.table_);
   table_idx_ = edge_table.table_idx_.load();
   capacity_ = edge_table.capacity_.load();
+  csr_needs_compaction_ = edge_table.csr_needs_compaction_.load();
 }
 
 EdgeTable& EdgeTable::operator=(EdgeTable&& other) noexcept {
@@ -497,6 +501,7 @@ EdgeTable& EdgeTable::operator=(EdgeTable&& other) noexcept {
     table_ = std::move(other.table_);
     table_idx_ = other.table_idx_.load();
     capacity_ = other.capacity_.load();
+    csr_needs_compaction_ = other.csr_needs_compaction_.load();
   }
   return *this;
 }
@@ -514,6 +519,9 @@ void EdgeTable::Swap(EdgeTable& edge_table) {
   auto cap = capacity_.load();
   capacity_.store(edge_table.capacity_.load());
   edge_table.capacity_.store(cap);
+  auto needs_compaction = csr_needs_compaction_.load();
+  csr_needs_compaction_.store(edge_table.csr_needs_compaction_.load());
+  edge_table.csr_needs_compaction_.store(needs_compaction);
 }
 
 EdgeTable EdgeTable::Clone() const {
@@ -531,6 +539,7 @@ EdgeTable EdgeTable::Clone() const {
 
   cow_clone.table_idx_ = table_idx_.load();
   cow_clone.capacity_ = capacity_.load();
+  cow_clone.csr_needs_compaction_ = csr_needs_compaction_.load();
   return cow_clone;
 }
 
@@ -570,12 +579,14 @@ void EdgeTable::SortByEdgeData(timestamp_t ts) {
 
 void EdgeTable::BatchDeleteVertices(const std::set<vid_t>& src_set,
                                     const std::set<vid_t>& dst_set) {
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   out_csr_->batch_delete_vertices(src_set, dst_set);
   in_csr_->batch_delete_vertices(dst_set, src_set);
 }
 
 void EdgeTable::BatchDeleteEdges(const std::vector<vid_t>& src_list,
                                  const std::vector<vid_t>& dst_list) {
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   out_csr_->batch_delete_edges(src_list, dst_list);
   in_csr_->batch_delete_edges(dst_list, src_list);
 }
@@ -583,14 +594,21 @@ void EdgeTable::BatchDeleteEdges(const std::vector<vid_t>& src_list,
 void EdgeTable::BatchDeleteEdges(
     const std::vector<std::pair<vid_t, int32_t>>& oe_edges,
     const std::vector<std::pair<vid_t, int32_t>>& ie_edges) {
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   out_csr_->batch_delete_edges(oe_edges);
   in_csr_->batch_delete_edges(ie_edges);
 }
 
 void EdgeTable::DeleteEdge(vid_t src_lid, vid_t dst_lid, int32_t oe_offset,
                            int32_t ie_offset, timestamp_t ts) {
-  out_csr_->delete_edge(src_lid, oe_offset, ts);
-  in_csr_->delete_edge(dst_lid, ie_offset, ts);
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
+  // Skip a direction that was not stored or not yet inserted.
+  if (oe_offset != INVALID_EDGE_OFFSET) {
+    out_csr_->delete_edge(src_lid, oe_offset, ts);
+  }
+  if (ie_offset != INVALID_EDGE_OFFSET) {
+    in_csr_->delete_edge(dst_lid, ie_offset, ts);
+  }
 }
 
 void EdgeTable::DeleteVertex(bool is_src, vid_t vid, timestamp_t ts) {
@@ -665,16 +683,18 @@ void EdgeTable::UpdateEdgeProperty(vid_t src_lid, vid_t dst_lid,
                                    int32_t oe_offset, int32_t ie_offset,
                                    int32_t col_id, const Value& prop,
                                    timestamp_t ts) {
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   auto accessor = get_edge_data_accessor(col_id);
   auto oe_edges = out_csr_->get_generic_view(ts).get_edges(src_lid);
-  auto oe_iter = oe_edges.begin();
+  // Raw-offset positioning must not scan a tombstone prefix via begin().
+  auto oe_iter = oe_edges.end();
   if (!position_iter_at_raw_slot(oe_iter, oe_edges, oe_offset)) {
     THROW_INVALID_ARGUMENT_EXCEPTION("invalid oe offset ");
   }
   accessor.set_data(oe_iter, prop, ts);
   if (meta_->is_bundled()) {
     auto ie_edges = in_csr_->get_generic_view(ts).get_edges(dst_lid);
-    auto ie_iter = ie_edges.begin();
+    auto ie_iter = ie_edges.end();
     if (!position_iter_at_raw_slot(ie_iter, ie_edges, ie_offset)) {
       THROW_INVALID_ARGUMENT_EXCEPTION("invalid ie offset ");
     }
@@ -829,6 +849,7 @@ void EdgeTable::DeleteProperties(Checkpoint& ckp,
 std::pair<int32_t, const void*> EdgeTable::AddEdge(
     vid_t src_lid, vid_t dst_lid, const std::vector<Value>& edge_data,
     timestamp_t ts, Allocator& alloc, bool insert_safe) {
+  csr_needs_compaction_.store(true, std::memory_order_relaxed);
   return internal::insert_edge_into_csr_internal(
       *out_csr_, *in_csr_, *table_.get(), table_idx_, *meta_, src_lid, dst_lid,
       edge_data, ts, alloc, insert_safe);
@@ -993,6 +1014,10 @@ void EdgeTable::BatchAddEdges(
 }
 
 void EdgeTable::Compact(const std::optional<std::string>& sort_key_for_nbr) {
+  if (!sort_key_for_nbr.has_value() &&
+      !csr_needs_compaction_.load(std::memory_order_relaxed)) {
+    return;
+  }
   out_csr_->compact();
   in_csr_->compact();
   if (sort_key_for_nbr.has_value()) {
@@ -1003,6 +1028,7 @@ void EdgeTable::Compact(const std::optional<std::string>& sort_key_for_nbr) {
     out_csr_->batch_sort_by_edge_data(1);
     in_csr_->batch_sort_by_edge_data(1);
   }
+  csr_needs_compaction_.store(false, std::memory_order_relaxed);
 }
 
 size_t EdgeTable::PropTableSize() const {
@@ -1229,6 +1255,13 @@ EdgeTable EdgeTable::OpenFrom(std::shared_ptr<Checkpoint> ckp,
   et.SetCapacity(
       meta.GetScalarAs<uint64_t>(ScalarKey(src, edge, dst, "capacity"))
           .value_or(0));
+  // Old nonzero checkpoints may retain ordinary writes even when this table
+  // is only touched by a subsequent COPY. Migrated v1 manifests have no base
+  // timestamp, so also check the checkpoint generation before inferring clean.
+  et.csr_needs_compaction_.store(
+      meta.GetScalarAs<bool>(ScalarKey(src, edge, dst, "csr_needs_compaction"))
+          .value_or(meta.base_timestamp() != 0 || ckp->id() != 0),
+      std::memory_order_relaxed);
   return et;
 }
 
@@ -1254,6 +1287,9 @@ void EdgeTable::DisassembleTo(ModuleBroker& store, CheckpointManifest& meta,
   }
   meta.SetScalar(ScalarKey(src, edge, dst, "capacity"),
                  std::to_string(GetCapacity()));
+  meta.SetScalar(
+      ScalarKey(src, edge, dst, "csr_needs_compaction"),
+      csr_needs_compaction_.load(std::memory_order_relaxed) ? "1" : "0");
 }
 
 void EdgeTable::ReuseCheckpointModules(Checkpoint& ckp,
@@ -1276,6 +1312,11 @@ void EdgeTable::ReuseCheckpointModules(Checkpoint& ckp,
     meta.CopyScalarFrom(prev, ScalarKey(src, edge, dst, "table_idx"));
   }
   meta.CopyScalarFrom(prev, ScalarKey(src, edge, dst, "capacity"));
+  // Write the current state, including the conservative legacy fallback,
+  // rather than propagating an absent scalar indefinitely.
+  meta.SetScalar(
+      ScalarKey(src, edge, dst, "csr_needs_compaction"),
+      csr_needs_compaction_.load(std::memory_order_relaxed) ? "1" : "0");
 }
 
 }  // namespace neug

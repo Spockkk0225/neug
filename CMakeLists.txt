@@ -97,6 +97,11 @@ option(BUILD_EXAMPLES "Build examples." ON)
 option(ENABLE_GCOV "Enable gcov (debug mode only)" FALSE)
 option(ENABLE_PROTOCOLS "Which protocols to enable, separated by semicolon, default is http. Or set it to all" "http")
 
+# Applied under src/ and inherited by NeuG consumers through the neug target.
+# Keep these out of directory scope here: third-party subdirectories inherit it.
+set(NEUG_COMPILE_DEFINITIONS)
+set(NEUG_PUBLIC_COMPILE_DEFINITIONS)
+
 # split ENABLE_PROTOCOLS into a list, or check if is all
 if(NOT ENABLE_PROTOCOLS OR ENABLE_PROTOCOLS STREQUAL "OFF" OR ENABLE_PROTOCOLS STREQUAL "")
     set(ENABLE_PROTOCOLS "http")
@@ -109,17 +114,17 @@ foreach(protocol IN LISTS ENABLE_PROTOCOLS)
     string(TOLOWER "${protocol}" protocol)
     if(protocol STREQUAL "http")
         message(STATUS "Enabling HTTP protocol")
-        add_definitions(-DENABLE_HTTP_PROTOCOL)
+        list(APPEND NEUG_COMPILE_DEFINITIONS ENABLE_HTTP_PROTOCOL)
     elseif(protocol STREQUAL "all")
         message(STATUS "Enabling all protocols")
-        add_definitions(-DENABLE_HTTP_PROTOCOL)
+        list(APPEND NEUG_COMPILE_DEFINITIONS ENABLE_HTTP_PROTOCOL)
         break()
     else()
         message(WARNING "Unknown protocol: ${protocol}")
     endif()
 endforeach()
 
-add_definitions(-DNEUG_CMAKE_VERSION="${CMAKE_PROJECT_VERSION}")
+list(APPEND NEUG_COMPILE_DEFINITIONS NEUG_CMAKE_VERSION="${CMAKE_PROJECT_VERSION}")
 
 # Windows port: disable features that are not yet supported or unnecessary for the core library.
 if(WIN32)
@@ -136,9 +141,9 @@ if(WIN32)
     set(BUILD_EXAMPLES OFF CACHE BOOL "Examples are disabled on Windows core build" FORCE)
     set(NEUG_NATIVE_ARCH OFF CACHE BOOL "Native architecture tuning is not supported on Windows" FORCE)
     set(ENABLE_BACKTRACES OFF CACHE BOOL "Backtraces are not supported on Windows yet" FORCE)
-    # Use dynamic C runtime (/MD) consistently across all targets and third-party
-    # dependencies to match vcpkg's x64-windows-static-md triplet.
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
+    # Default to /MD for vcpkg's static-md packages. Standalone Lite packages
+    # can select /MT; all bundled dependencies must use the same runtime.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "MSVC runtime library")
     # Windows headers define an ERROR macro which conflicts with glog's ERROR
     # severity level. Disable abbreviated severity macros on Windows.
     add_compile_definitions(GLOG_NO_ABBREVIATED_SEVERITIES)
@@ -194,7 +199,7 @@ if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
                "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
 endif ()
 
-add_compile_definitions(NEUG_VERSION="${NEUG_VERSION}")
+list(APPEND NEUG_COMPILE_DEFINITIONS NEUG_VERSION="${NEUG_VERSION}")
 
 # C++ standard is required on all platforms.
 set(CMAKE_CXX_STANDARD 20)
@@ -231,7 +236,8 @@ if (APPLE)
 elseif(NOT WIN32)
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lopen-pal")
-    else ()
+    elseif(NOT CMAKE_SKIP_RPATH)
+        # Honor the no-RPATH setting used by standalone binary packages.
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,-rpath,$ORIGIN")
     endif ()
 endif ()
@@ -455,7 +461,7 @@ if (WITH_MIMALLOC)
         set_target_properties(mimalloc-static PROPERTIES DEBUG_POSTFIX "")
     endif()
     include_directories(SYSTEM third_party/mimalloc/include)
-    add_compile_definitions(NEUG_WITH_MIMALLOC)
+    list(APPEND NEUG_PUBLIC_COMPILE_DEFINITIONS NEUG_WITH_MIMALLOC)
     unset(PACKAGE_VERSION) # Unset PACKAGE_VERSION to avoid generate two PACKAGE_VERSION in config.h for libdwarf-lite.
 endif()
 
@@ -467,7 +473,7 @@ build_abseil_as_third_party()
 
 if(BUILD_TEST)
     enable_testing()
-    add_compile_definitions(NEUG_BUILD_TEST)
+    list(APPEND NEUG_PUBLIC_COMPILE_DEFINITIONS NEUG_BUILD_TEST)
     # Always use the bundled googletest to avoid discrepancies in system packages.
     add_subdirectory(third_party/gtest EXCLUDE_FROM_ALL)
     add_library(neug::GTest INTERFACE IMPORTED)
@@ -547,7 +553,8 @@ message(STATUS "CMAKE_CXX_COMPILER: ${CMAKE_CXX_COMPILER}")
 
 
 function(add_neug_test TEST_NAME)
-    set(SRCS ${ARGN})
+    cmake_parse_arguments(NEUG_TEST "" "TEST_PREFIX" "" ${ARGN})
+    set(SRCS ${NEUG_TEST_UNPARSED_ARGUMENTS})
     add_executable(${TEST_NAME} ${SRCS})
     target_link_libraries(${TEST_NAME} PUBLIC neug::GTest neug
         ${Protobuf_LIBRARIES} ${GLOG_LIBRARIES}
@@ -570,7 +577,8 @@ function(add_neug_test TEST_NAME)
     endif()
     include(GoogleTest)
 	add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
-	gtest_add_tests(TARGET ${TEST_NAME} TEST_LIST ${TEST_NAME}_tests)
+	gtest_add_tests(TARGET ${TEST_NAME} TEST_PREFIX "${NEUG_TEST_TEST_PREFIX}"
+        TEST_LIST ${TEST_NAME}_tests)
 endfunction()
 
 
@@ -887,6 +895,7 @@ file(GLOB_RECURSE FILES_NEED_FORMAT
         "src/**/*.cc"
         "src/**/*.cpp"
         "tests/**/*.h"
+        "tests/c_api/*.c"
         "tests/**/*.cc"
         "tests/**/*.cpp"
         "tools/**/*.h"

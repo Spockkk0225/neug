@@ -57,21 +57,18 @@ def resolve(platforms="all", python_versions="all"):
     for platform, (arch, oss_platform, runner) in PLATFORMS.items():
         if platform not in selected:
             continue
-        extensions = EXTENSIONS.split(";")
-        if platform.startswith("windows-"):
-            extensions.remove("vector_search")
         row = dict(
             platform=platform,
             arch=arch,
             oss_platform=oss_platform,
             runner=runner,
             build_runner=runner,
-            extensions=";".join(extensions),
+            extensions=EXTENSIONS,
         )
         if platform.startswith("linux-"):
             row.update(
-                wheel_image=f"{REGISTRY}/neug-manylinux:v0.2.0-{arch}",
-                node_image=f"{REGISTRY}/neug-manylinux:v0.1.3-{arch}-node",
+                wheel_image=f"{REGISTRY}/neug-manylinux:2026.03.13-2-{arch}",
+                node_image=f"{REGISTRY}/neug-manylinux:2026.03.13-2-{arch}-node",
                 cibw_arch="aarch64" if arch == "arm64" else arch,
             )
             if os.environ.get("GITHUB_REPOSITORY") == "alibaba/neug":
@@ -85,7 +82,22 @@ def resolve(platforms="all", python_versions="all"):
     return dict(
         platforms=[r["platform"] for r in rows],
         matrix=rows,
+        c_api_matrix=[
+            {"platform": r["platform"], "arch": r["arch"], "runner": r["runner"]}
+            for r in rows
+            if r["platform"]
+            in (
+                "linux-x86_64",
+                "linux-arm64",
+                "osx-arm64",
+                "windows-x86_64",
+                "windows-arm64",
+            )
+        ],
         linux=[r for r in rows if r["platform"].startswith("linux-")],
+        linux_architectures=[
+            r["arch"] for r in rows if r["platform"].startswith("linux-")
+        ],
         windows_architectures=[
             r["arch"] for r in rows if r["platform"].startswith("windows-")
         ],
@@ -95,10 +107,10 @@ def resolve(platforms="all", python_versions="all"):
         ),
         cibw_build=" ".join("cp" + v.replace(".", "") + "-*" for v in versions),
         extensions=EXTENSIONS,
-        windows_extensions=EXTENSIONS.replace(";vector_search", ""),
-        dev_image=f"{REGISTRY}/neug-dev:v0.1.3",
+        dev_image=f"{REGISTRY}/neug-dev:2026.03.13-2",
         verify_java="java" in selected,
         packaging_python="3.13",
+        wheel_host_python="3.11",
     )
 
 

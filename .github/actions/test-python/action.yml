@@ -103,6 +103,7 @@ runs:
       python -m pytest -sv tests/test_dml.py
       python -m pytest -sv tests/test_query.py
       python -m pytest -sv tests/test_path.py
+      python -m pytest -sv tests/test_namespace.py
       python -m pytest -sv tests/test_persistence.py
       python -m pytest -sv tests/test_call_string_literal.py
       python -m pytest -sv tests/test_dataset.py
@@ -180,6 +181,13 @@ runs:
     working-directory: tools/python_bind
     run: |
       python -m pytest -sv tests/test_db_concurrent.py
+
+  - name: Run Insert Capacity Regression Tests
+    id: run-insert-capacity-test
+    shell: bash
+    working-directory: tools/python_bind
+    run: |
+      python -m pytest -sv tests/transaction/test_insert_capacity.py
 
   - name: Run Transaction Concurrent Test
     id: run-transaction-concurrent-test
@@ -314,9 +322,8 @@ runs:
     run: |
       python -m pytest -sv tests/test_call_params.py
 
-  # Upstream excludes Windows vector_search until the ZVec MSVC port is available.
   - name: Run Vector Search Python Test
-    if: inputs.platform != 'windows' && contains(format(';{0};', inputs.extensions), ';vector_search;')
+    if: contains(format(';{0};', inputs.extensions), ';vector_search;')
     shell: bash
     working-directory: tools/python_bind
     env:

@@ -14,16 +14,19 @@
  */
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <memory>
+#include <thread>
 
 #include "neug/common/columns/edge_columns.h"
+#include "neug/common/types/value.h"
 #include "neug/compiler/common/type_utils.h"
-#include "neug/compiler/common/types/value/value.h"
 #include "neug/compiler/common/vector/value_vector.h"
 #include "neug/compiler/function/cast/vector_cast_functions.h"
 #include "neug/compiler/gopt/g_type_converter.h"
@@ -96,6 +99,21 @@ void expect_signature_eq(const ColumnCowSignature& lhs,
   EXPECT_EQ(lhs.element_num, rhs.element_num);
   EXPECT_EQ(lhs.value_sum, rhs.value_sum);
   EXPECT_EQ(lhs.first_element_size, rhs.first_element_size);
+}
+
+// Regression test for #1100: a DataType built from a bare DataTypeId (e.g. a
+// function parameter type placeholder such as PROPERTIES's LIST argument) has
+// no ExtraTypeInfo. ToString() must degrade gracefully instead of
+// dereferencing a null type_info_, which previously segfaulted the process
+// while rendering the "supported inputs" binder error for single-argument
+// properties(n).
+TEST(DataTypeToStringTest, BareNestedTypeWithoutExtraInfoDoesNotCrash) {
+  EXPECT_EQ(DataType(DataTypeId::kList).ToString(), "LIST");
+  EXPECT_EQ(DataType(DataTypeId::kArray).ToString(), "ARRAY");
+  EXPECT_EQ(DataType(DataTypeId::kMap).ToString(), "MAP");
+  EXPECT_EQ(DataType(DataTypeId::kStruct).ToString(), "STRUCT");
+  // Sanity check: fully-specified nested types still render their children.
+  EXPECT_EQ(DataType::List(DataType::INT32).ToString(), "LIST<INT32>");
 }
 
 #ifndef NDEBUG
@@ -236,6 +254,25 @@ class TypedColumnInt32CowTest : public ::testing::Test {
 
 TYPED_TEST_SUITE(TypedColumnInt32CowTest, Int32Cases);
 
+TYPED_TEST(TypedColumnInt32CowTest, ResizeCloneWithoutDetach) {
+  auto ckp = this->create_checkpoint();
+  TypedColumn<int32_t> original;
+  original.Open(*ckp, ModuleDescriptor(), TypeParam::kOpenLevel);
+  original.resize(4, Value::INT32(42));
+  const auto* original_data = original.data();
+  auto module = original.Clone();
+  auto* clone = static_cast<TypedColumn<int32_t>*>(module.get());
+  clone->resize(4);
+  EXPECT_EQ(clone->data(), original_data);
+  clone->resize(32, Value::INT32(7));
+  EXPECT_EQ(original.size(), 4);
+  EXPECT_EQ(original.data(), original_data);
+  EXPECT_NE(clone->data(), original_data);
+  clone->set_value(0, 99);
+  EXPECT_EQ(original.get_view(0), 42);
+  EXPECT_EQ(clone->get_view(31), 7);
+}
+
 TYPED_TEST(TypedColumnInt32CowTest, CowIsolationAndDumpOpenMatrix) {
   TypedColumn<int32_t> original;
   auto base_ckp = this->create_checkpoint();
@@ -315,6 +352,49 @@ class TypedColumnStringCowTest : public ::testing::Test {
 };
 
 TYPED_TEST_SUITE(TypedColumnStringCowTest, StringCases);
+
+TYPED_TEST(TypedColumnStringCowTest, ResizeAfterMove) {
+  auto ckp = this->create_checkpoint();
+  StringColumn original;
+  original.Open(*ckp, ModuleDescriptor(), TypeParam::kOpenLevel);
+  original.resize(4, size_t{1024});
+  original.set_value(0, "before move");
+  StringColumn moved(std::move(original));
+  EXPECT_EQ(moved.get_view(0), "before move");
+  ASSERT_NO_THROW(moved.resize(32, size_t{4096}));
+  moved.set_value(31, "after move");
+  EXPECT_EQ(moved.size(), 32);
+  EXPECT_EQ(moved.get_view(0), "before move");
+  EXPECT_EQ(moved.get_view(31), "after move");
+  EXPECT_GE(moved.available_space(), 4096 - std::string("after move").size());
+}
+
+TYPED_TEST(TypedColumnStringCowTest, ResizeCloneWithoutDetach) {
+  auto ckp = this->create_checkpoint();
+  StringColumn original;
+  original.Open(*ckp, ModuleDescriptor(), TypeParam::kOpenLevel);
+  original.resize(4, size_t{1024});
+  original.set_value(0, "original");
+  const auto old_available = original.available_space();
+  const auto* old_bytes = original.get_view(0).data();
+  auto module = original.Clone();
+  auto* clone = static_cast<StringColumn*>(module.get());
+  clone->resize(32, size_t{0});
+  EXPECT_EQ(clone->get_view(0).data(),
+            old_bytes);  // No payload copy for row-only growth.
+  EXPECT_EQ(original.size(), 4);
+  SetResizeFailureCountdownForTest(
+      1);  // Item allocation succeeds, byte allocation fails.
+  EXPECT_THROW(clone->resize(64, size_t{4096}), std::bad_alloc);
+  SetResizeFailureCountdownForTest(-1);
+  EXPECT_EQ(clone->size(), 32);
+  EXPECT_EQ(clone->get_view(0), "original");
+  clone->resize(64, size_t{4096});
+  EXPECT_EQ(original.available_space(), old_available);
+  EXPECT_EQ(original.get_view(0).data(), old_bytes);
+  EXPECT_NE(clone->get_view(0).data(), old_bytes);
+  EXPECT_EQ(clone->get_view(0), "original");
+}
 
 TYPED_TEST(TypedColumnStringCowTest, CowIsolationAndDumpOpenMatrix) {
   TypedColumn<std::string_view> original;
@@ -487,6 +567,78 @@ TEST(ListPropertyColumnTest, RecursiveLifecycle) {
   EXPECT_EQ(reopened.get_any(0), final_value);
   EXPECT_EQ(ListValue::GetChildren(reopened.get_any(1)).size(), 0);
 
+  std::filesystem::remove_all(temp_dir);
+}
+
+TEST(ListPropertyColumnTest, ConcurrentAppendUsesDisjointRanges) {
+  auto temp_dir =
+      std::filesystem::temp_directory_path() /
+      ("list_cas_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  CheckpointManager manager;
+  manager.Open(temp_dir.string());
+  auto ckp = make_checkpoint(manager);
+  ListPropertyColumn column(DataType::List(DataType::INT64));
+  column.Open(*ckp, ModuleDescriptor{}, MemoryLevel::kInMemory);
+  constexpr size_t rows = 4096;
+  column.resize(rows + 1);
+  // Leave spare element capacity via the existing exclusive update path.
+  column.set_any(0,
+                 Value::LIST(DataType::INT64,
+                             std::vector<Value>(rows * 4, Value::INT64(-1))),
+                 true);
+  column.set_any(0, Value::LIST(DataType::INT64, {Value::INT64(-1)}), true);
+  auto payload = [](size_t row) {
+    return Value::LIST(DataType::INT64,
+                       {Value::INT64(row), Value::INT64(row + 10000),
+                        Value::INT64(row + 20000)});
+  };
+  std::atomic<int> ready{0};
+  std::vector<std::future<void>> workers;
+  for (size_t worker = 0; worker < 4; ++worker) {
+    workers.push_back(std::async(std::launch::async, [&, worker] {
+      ready.fetch_add(1);
+      while (ready.load() != 4)
+        std::this_thread::yield();
+      for (size_t row = worker + 1; row <= rows; row += 4)
+        column.set_any(row, payload(row), false);
+    }));
+  }
+  for (auto& worker : workers)
+    worker.get();
+  for (size_t row = 1; row <= rows; ++row) {
+    ASSERT_EQ(column.get_any(row), payload(row)) << "row=" << row;
+  }
+  std::filesystem::remove_all(temp_dir);
+}
+
+TEST(ListPropertyColumnTest, FailedReservationDoesNotConsumeCapacity) {
+  auto temp_dir =
+      std::filesystem::temp_directory_path() /
+      ("list_cas_capacity_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(temp_dir);
+  CheckpointManager manager;
+  manager.Open(temp_dir.string());
+  auto ckp = make_checkpoint(manager);
+  ListPropertyColumn column(DataType::List(DataType::INT64));
+  column.Open(*ckp, ModuleDescriptor{}, MemoryLevel::kInMemory);
+  column.resize(3);
+  auto three = Value::LIST(DataType::INT64,
+                           {Value::INT64(1), Value::INT64(2), Value::INT64(3)});
+  auto two = Value::LIST(DataType::INT64, {Value::INT64(4), Value::INT64(5)});
+  column.set_any(0, three, true);  // tail=3, capacity=3
+  column.set_any(0, Value::LIST(DataType::INT64, {Value::INT64(9)}),
+                 true);  // tail=4, capacity=6
+  EXPECT_THROW(column.set_any(1, three, false), std::exception);
+  EXPECT_THROW(column.set_any(1, three, false), std::exception);
+  EXPECT_TRUE(ListValue::GetChildren(column.get_any(1)).empty());
+  EXPECT_NO_THROW(column.set_any(1, two, false));
+  EXPECT_EQ(column.get_any(1), two);
+  EXPECT_THROW(column.set_any(2, two, false), std::exception);
   std::filesystem::remove_all(temp_dir);
 }
 
@@ -985,20 +1137,32 @@ TEST(StructPropertyColumnTest, PositionalCompilerOperationsKeepChildTypes) {
       common::LogicalTypeUtils::purgeAny(with_unknown, DataType::INT32);
   EXPECT_EQ(purged, narrow);
 
-  std::vector<std::unique_ptr<compiler_impl::Value>> children;
-  children.push_back(std::make_unique<compiler_impl::Value>(int32_t{7}));
-  children.push_back(std::make_unique<compiler_impl::Value>(int64_t{9}));
-  compiler_impl::Value value(narrow, std::move(children));
-  EXPECT_EQ(value.toString(), "[7, 9]");
-  compiler_impl::Value blank_value(value);
-  blank_value.setDataType(blank_narrow);
-  EXPECT_EQ(blank_value.toString(), "[7, 9]");
-
   common::ValueVector vector(narrow);
   common::StructVector::getFieldVector(&vector, 0)->setValue<int32_t>(0, 7);
   common::StructVector::getFieldVector(&vector, 1)->setValue<int64_t>(0, 9);
   EXPECT_EQ(common::TypeUtils::toString(common::struct_entry_t{0}, &vector),
             "[7, 9]");
+  EXPECT_EQ(vector.getAsValue(0),
+            Value::STRUCT(narrow, {Value::INT32(7), Value::INT64(9)}));
+}
+
+TEST(CompilerValueVectorTest, RoundTripsSharedValues) {
+  const auto array_type = DataType::Array(DataType::INT32, 2);
+  const auto type = DataType::Struct(
+      {"label", "values", "at", "reference"},
+      {DataType::Varchar(30), array_type, DataType::TIMESTAMP_MS,
+       DataType(DataTypeId::kInternalId)});
+  const auto value = Value::STRUCT(
+      type,
+      {Value::VARCHAR("event", 30),
+       Value::ARRAY(array_type, {Value(DataType::INT32), Value::INT32(7)}),
+       Value::TIMESTAMPMS(DateTime(-877)), Value::INTERNAL_ID({12, 3})});
+  common::ValueVector vector(type);
+  vector.copyFromValue(1, value);
+  EXPECT_EQ(vector.getAsValue(1), value);
+  vector.copyFromValue(1, Value(type));
+  EXPECT_TRUE(vector.getAsValue(1).IsNull());
+  EXPECT_EQ(vector.getAsValue(1).type(), type);
 }
 
 TEST(StructPropertyColumnTest, ConstructionAndDecodeRejectMixedNames) {
@@ -1071,6 +1235,136 @@ TEST(StructPropertyColumnTest, DataTypeArchiveRoundTripPreservesNames) {
     EXPECT_EQ(StructType::GetFieldNames(parsed),
               StructType::GetFieldNames(type));
   }
+}
+
+TEST(VecColumnTest, IndexAccessorIndependentCapacityAndNoImplicitGrowth) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("accessor_capacity_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  {
+    CheckpointManager manager;
+    manager.Open(dir.string());
+    auto ckp = make_checkpoint(manager);
+    DefaultIndexIDAccessor accessor;
+    accessor.Open(*ckp, ModuleDescriptor{}, MemoryLevel::kInMemory);
+    accessor.Resize(2, 1);
+    EXPECT_EQ(accessor.UpsertVID(0, false), 0);
+    EXPECT_THROW(accessor.UpsertVID(1, false), exception::StorageException);
+    EXPECT_EQ(accessor.GetNextIndexID(), 1);
+    EXPECT_EQ(accessor.GetIndexIDByVID(1), INVALID_INDEX_ID);
+    accessor.Resize(2, 3);
+    EXPECT_EQ(accessor.VertexCapacity(), 2);
+    EXPECT_EQ(accessor.UpsertVID(1, false), 1);
+    EXPECT_THROW(accessor.UpsertVID(2, false), exception::StorageException);
+    EXPECT_EQ(accessor.GetNextIndexID(), 2);
+    accessor.Resize(3, 3);
+    EXPECT_EQ(accessor.IndexCapacity(), 3);
+    EXPECT_EQ(accessor.UpsertVID(2, false), 2);
+    EXPECT_EQ(accessor.GetVisibleLimit(), 3);
+    auto capacity_clone = accessor.Clone();
+    auto* grown = static_cast<IndexIDAccessor*>(capacity_clone.get());
+    // Reverse-only growth must not allocate or fork the forward container.
+    SetResizeFailureCountdownForTest(0);
+    EXPECT_NO_THROW(grown->Resize(3, 5));
+    EXPECT_EQ(grown->VertexCapacity(), 3);
+    EXPECT_EQ(grown->IndexCapacity(), 5);
+    EXPECT_EQ(accessor.IndexCapacity(), 3);
+    EXPECT_THROW(grown->Resize(5, 7), std::bad_alloc);
+    SetResizeFailureCountdownForTest(-1);
+    EXPECT_EQ(grown->VertexCapacity(), 3);
+    EXPECT_EQ(grown->IndexCapacity(), 5);
+    grown->Resize(5, 5);
+    EXPECT_EQ(grown->VertexCapacity(), 5);
+    EXPECT_EQ(grown->IndexCapacity(), 5);
+    EXPECT_EQ(accessor.VertexCapacity(), 3);
+    EXPECT_EQ(grown->GetIndexIDByVID(0), 0);
+    EXPECT_EQ(grown->GetIndexIDByVID(4), INVALID_INDEX_ID);
+    EXPECT_EQ(grown->GetVIDByIndexID(4), INVALID_VID);
+    EXPECT_EQ(grown->GetVisibleLimit(), 3);
+    auto clone = accessor.Clone();
+    auto* detached = static_cast<IndexIDAccessor*>(clone.get());
+    detached->Detach(*ckp, MemoryLevel::kInMemory);
+    detached->UpsertVID(0, true);
+    EXPECT_EQ(accessor.GetIndexIDByVID(0), 0);
+    EXPECT_EQ(accessor.GetVisibleLimit(), 3);
+    EXPECT_EQ(detached->GetVisibleLimit(), 4);
+    EXPECT_EQ(accessor.GetNextIndexID(), 4);
+    EXPECT_TRUE(accessor.DeleteVID(1).ok());
+    EXPECT_EQ(accessor.GetVIDByIndexID(1), INVALID_VID);
+    EXPECT_EQ(accessor.GetVisibleLimit(), 3);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST(VecColumnTest, ConcurrentReservedAppendAndRead) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("vec_concurrent_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  {
+    CheckpointManager manager;
+    manager.Open(dir.string());
+    auto ckp = make_checkpoint(manager);
+    constexpr size_t count = 4096;
+    auto type = DataType::Array(DataType::FLOAT, 2);
+    auto accessor = std::make_unique<DefaultIndexIDAccessor>();
+    accessor->Open(*ckp, ModuleDescriptor{}, MemoryLevel::kInMemory);
+    accessor->Resize(count, count);
+    auto buffer = ckp->CreateRuntimeContainer(count * 2 * sizeof(float),
+                                              MemoryLevel::kInMemory);
+    VecColumn column(std::move(buffer), std::move(accessor), type, count,
+                     Value::ARRAY(type, {Value::FLOAT(0), Value::FLOAT(0)}),
+                     *ckp, MemoryLevel::kInMemory);
+    std::unique_ptr<std::atomic<bool>[]> ready(new std::atomic<bool>[count] {});
+    std::atomic<bool> start{false};
+    std::vector<std::thread> writers;
+    for (size_t worker = 0; worker < 4; ++worker) {
+      writers.emplace_back([&, worker] {
+        while (!start.load())
+          std::this_thread::yield();
+        for (size_t vid = worker; vid < count; vid += 4) {
+          column.set_any(vid,
+                         Value::ARRAY(type, {Value::FLOAT(float(vid)),
+                                             Value::FLOAT(float(vid + 1))}),
+                         false);
+          ready[vid].store(true, std::memory_order_release);
+        }
+      });
+    }
+    auto reader = std::async(std::launch::async, [&] {
+      start.store(true);
+      for (size_t vid = 0; vid < count; ++vid) {
+        while (!ready[vid].load(std::memory_order_acquire))
+          std::this_thread::yield();
+        const auto id = column.get_offset_accessor()->GetIndexIDByVID(vid);
+        EXPECT_LT(id, count);
+        EXPECT_EQ(column.get_offset_accessor()->GetVIDByIndexID(id), vid);
+        auto value = column.get_any(vid);
+        EXPECT_EQ(ArrayValue::GetChildren(value)[0].GetValue<float>(),
+                  float(vid));
+        EXPECT_EQ(ArrayValue::GetChildren(value)[1].GetValue<float>(),
+                  float(vid + 1));
+      }
+    });
+    for (auto& writer : writers)
+      writer.join();
+    reader.get();
+    EXPECT_EQ(column.get_offset_accessor()->GetNextIndexID(), count);
+    auto clone = column.Clone();
+    auto* detached = dynamic_cast<VecColumn*>(clone.get());
+    detached->Detach(*ckp, MemoryLevel::kInMemory);
+    ASSERT_TRUE(detached->get_offset_accessor()->DeleteVID(0).ok());
+    EXPECT_NE(column.get_offset_accessor()->GetIndexIDByVID(0),
+              INVALID_INDEX_ID);
+    EXPECT_EQ(detached->get_offset_accessor()->GetIndexIDByVID(0),
+              INVALID_INDEX_ID);
+  }
+  std::filesystem::remove_all(dir);
 }
 
 TEST(VecColumnTest, AccessResizeCloneAndDumpOpen) {

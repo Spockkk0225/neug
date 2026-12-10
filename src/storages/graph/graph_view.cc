@@ -88,12 +88,23 @@ bool VertexTableView::get_lid(const Value& oid, vid_t& lid,
 
 vid_t VertexTableView::LidNum() const { return indexer_->size(); }
 
+bool VertexTableView::get_insert_lid(const Value& oid, vid_t& lid,
+                                     timestamp_t read_ts,
+                                     timestamp_t owner) const {
+  return indexer_->get_index(oid, lid) && (v_ts_->IsVertexValid(lid, read_ts) ||
+                                           v_ts_->IsInsertedBy(lid, owner));
+}
+
 size_t VertexTableView::VertexNum() const {
   return v_ts_->ValidVertexNum(MAX_TIMESTAMP, indexer_->size());
 }
 
 bool VertexTableView::IsValidLid(vid_t lid, timestamp_t ts) const {
   return lid < indexer_->size() && v_ts_->IsVertexValid(lid, ts);
+}
+
+timestamp_t VertexTableView::GetInsertTimestamp(vid_t lid) const {
+  return v_ts_->GetInsertTimestamp(lid);
 }
 
 Value VertexTableView::GetOid(vid_t lid, timestamp_t ts) const {
@@ -145,6 +156,7 @@ EdgeTableView::EdgeTableView(EdgeTable& table)
       out_csr_(table.out_csr_.get()),
       in_csr_(table.in_csr_.get()),
       table_idx_(&table.table_idx_),
+      csr_needs_compaction_(&table.csr_needs_compaction_),
       view_(*table.table()) {}
 
 CsrView EdgeTableView::GetOutgoingView(timestamp_t ts) const {
@@ -199,10 +211,12 @@ EdgeDataAccessor EdgeTableView::GetDataAccessor(
 
 std::pair<int32_t, const void*> EdgeTableView::AddEdge(
     vid_t src_lid, vid_t dst_lid, const std::vector<Value>& properties,
-    timestamp_t ts, Allocator& alloc, bool insert_safe) {
+    timestamp_t ts, Allocator& alloc, bool insert_safe,
+    EdgeInsertOffsets* offsets) {
+  csr_needs_compaction_->store(true, std::memory_order_relaxed);
   return internal::insert_edge_into_csr_internal(
       *out_csr_, *in_csr_, view_, *table_idx_, *meta_, src_lid, dst_lid,
-      properties, ts, alloc, insert_safe);
+      properties, ts, alloc, insert_safe, offsets);
 }
 
 // ── GraphView ──
@@ -231,6 +245,11 @@ result<std::vector<StorageIndex*>> GraphView::GetIndexesContainingProperty(
     indexes.push_back(binding.index);
   }
   return indexes;
+}
+
+result<std::vector<ShowIndexStats>> GraphView::ShowIndexes(
+    const IndexOptions& options) const {
+  return index_manager_->ShowIndexes(options);
 }
 
 result<std::vector<StorageIndex*>> GraphView::GetAllIndexes() const {
@@ -358,7 +377,7 @@ Status GraphView::AddEdge(label_t src_label, vid_t src_lid, label_t dst_label,
                           vid_t dst_lid, label_t edge_label,
                           const std::vector<Value>& properties, timestamp_t ts,
                           Allocator& alloc, int32_t& oe_offset,
-                          const void*& prop) {
+                          const void*& prop, EdgeInsertOffsets* offsets) {
   uint32_t index =
       schema_->generate_edge_label(src_label, dst_label, edge_label);
   auto it = edge_views_.find(index);
@@ -370,8 +389,8 @@ Status GraphView::AddEdge(label_t src_label, vid_t src_lid, label_t dst_label,
                       std::to_string(edge_label) + ">");
   }
   try {
-    auto ret =
-        it->second.AddEdge(src_lid, dst_lid, properties, ts, alloc, false);
+    auto ret = it->second.AddEdge(src_lid, dst_lid, properties, ts, alloc,
+                                  false, offsets);
     oe_offset = ret.first;
     prop = ret.second;
   } catch (const std::exception& e) {
