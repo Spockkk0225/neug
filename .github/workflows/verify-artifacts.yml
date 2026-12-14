@@ -99,7 +99,7 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: full-sdk-verification-${{ matrix.platform }}-${{ github.run_id }}
+        name: verification-full-sdk-${{ matrix.platform }}-${{ github.run_id }}
         path: build/full-sdk-verify/verification.json
         if-no-files-found: ignore
 
