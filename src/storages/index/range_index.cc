@@ -1,12 +1,31 @@
+/**
+ * Copyright 2020 Alibaba Group Holding Limited.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 #include "neug/storages/index/range_index.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <set>
 
 #include "neug/storages/checkpoint.h"
 #include "neug/storages/checkpoint_manifest.h"
 #include "neug/storages/graph/vertex_table.h"
 #include "neug/storages/index/art_tree/art.h"
+#include "neug/storages/index/index_query_params.h"
 #include "neug/storages/module/module_factory.h"
 
 namespace neug {
@@ -20,6 +39,9 @@ bool RangeIndex::SupportsType(DataTypeId type) {
 #define RANGE_NUMERIC_CASE(type_id, cpp_type) case DataTypeId::type_id:
     FOR_EACH_NUMERIC_DATA_TYPE(RANGE_NUMERIC_CASE)
 #undef RANGE_NUMERIC_CASE
+  case DataTypeId::kVarchar:
+  case DataTypeId::kDate:
+  case DataTypeId::kTimestampMs:
     return true;
   default:
     return false;
@@ -42,10 +64,22 @@ bool RangeIndex::IsOrdered(const Value& value) {
 Status RangeIndex::Init(std::unique_ptr<IndexMeta> meta,
                         std::unique_ptr<IndexIDAccessor> accessor) {
   if (!meta || meta->schema.columns.size() != 1 ||
-      !SupportsType(meta->schema.columns.front().property_type.id()) ||
-      !meta->options.empty()) {
-    return Status(StatusCode::ERR_INVALID_ARGUMENT,
-                  "RANGE index requires one numeric property and no options");
+      !SupportsType(meta->schema.columns.front().property_type.id())) {
+    return Status(
+        StatusCode::ERR_INVALID_ARGUMENT,
+        "RANGE index requires one numeric, STRING, DATE, or DATETIME property");
+  }
+  for (const auto& [key, value] : meta->options) {
+    size_t threshold = 0;
+    const auto [end, error] =
+        std::from_chars(value.data(), value.data() + value.size(), threshold);
+    if (meta->options.find("scan_threshold") == meta->options.end() ||
+        meta->options.size() != 1 || error != std::errc{} ||
+        end != value.data() + value.size() || threshold == SIZE_MAX) {
+      return Status(StatusCode::ERR_INVALID_ARGUMENT,
+                    "RANGE index only supports scan_threshold: an unsigned "
+                    "row count smaller than SIZE_MAX");
+    }
   }
   return StorageIndex::Init(std::move(meta), std::move(accessor));
 }
@@ -165,41 +199,65 @@ Status RangeIndex::AppendImpl(index_id_t index_id, const IndexValues& values) {
 result<std::vector<SearchCandidate>> RangeIndex::SearchImpl(
     const IndexQueryParams& params) {
   const auto& type = meta_->schema.columns.front().property_type;
-  std::vector<index_id_t> ids;
-  if (const auto* single = dynamic_cast<const SingleQueryParams*>(&params)) {
-    if (!IsOrdered(single->value)) {
-      return std::vector<SearchCandidate>{};
-    }
-    if (single->value.type() != type) {
-      RETURN_STATUS_ERROR(StatusCode::ERR_INVALID_ARGUMENT,
-                          "RANGE index query value type mismatch");
-    }
-    ids = tree_->Lookup(single->value);
-  } else if (const auto* range =
-                 dynamic_cast<const RangeQueryParams*>(&params)) {
-    for (const auto* bound : {&range->lower, &range->upper}) {
-      if (*bound && !IsOrdered(**bound)) {
-        return std::vector<SearchCandidate>{};
-      }
-      if (*bound && (**bound).type() != type) {
-        RETURN_STATUS_ERROR(StatusCode::ERR_INVALID_ARGUMENT,
-                            "RANGE index bound type mismatch");
-      }
-    }
-    ids = tree_->Range(range->lower, range->upper, range->include_lower,
-                       range->include_upper);
-  } else {
+  const auto option = meta_->options.find("scan_threshold");
+  const size_t threshold =
+      option == meta_->options.end() ? 10000 : std::stoull(option->second);
+  const auto* single = dynamic_cast<const SingleQueryParams*>(&params);
+  const auto* range = dynamic_cast<const RangeQueryParams*>(&params);
+  if (!single && !range) {
     RETURN_STATUS_ERROR(StatusCode::ERR_INVALID_ARGUMENT,
                         "Unsupported RANGE index query parameters");
   }
-
+  size_t remaining =
+      std::min(threshold, single ? single->budget : range->budget);
   std::vector<SearchCandidate> candidates;
-  candidates.reserve(ids.size());
-  for (auto id : ids) {
-    if (!params.vertex_set ||
-        params.vertex_set->valid(index_id_accessor_->GetVIDByIndexID(id))) {
-      candidates.push_back({id});
+  const auto collect = [&](const std::optional<Value>& lower,
+                           const std::optional<Value>& upper,
+                           bool include_lower, bool include_upper) -> Status {
+    for (const auto* bound : {&lower, &upper}) {
+      if (*bound && !IsOrdered(**bound)) {
+        return Status::OK();
+      }
+      if (*bound && (**bound).type() != type) {
+        return Status(StatusCode::ERR_INVALID_ARGUMENT,
+                      "RANGE index bound type mismatch");
+      }
     }
+    // ART reports incomplete traversal explicitly; never use partial results.
+    auto ids =
+        tree_->Range(lower, upper, include_lower, include_upper, remaining);
+    if (!ids) {
+      return Status(StatusCode::ERR_NOT_FOUND,
+                    "RANGE index scan_threshold exceeded");
+    }
+    // Consume the shared raw candidate budget before visibility filtering.
+    remaining -= ids->size();
+    for (auto id : *ids) {
+      if (!params.vertex_set ||
+          params.vertex_set->valid(index_id_accessor_->GetVIDByIndexID(id))) {
+        candidates.push_back({id});
+      }
+    }
+    return Status::OK();
+  };
+  if (single) {
+    std::set<Value> seen;
+    for (const auto& key : single->values) {
+      if (!IsOrdered(key)) {
+        continue;
+      }
+      if (key.type() != type) {
+        RETURN_STATUS_ERROR(StatusCode::ERR_INVALID_ARGUMENT,
+                            "RANGE index query value type mismatch");
+      }
+      if (seen.insert(key).second) {
+        RETURN_STATUS_ERROR_IF_NOT_OK(collect(key, key, true, true));
+      }
+    }
+  } else {
+    RETURN_STATUS_ERROR_IF_NOT_OK(collect(range->lower, range->upper,
+                                          range->include_lower,
+                                          range->include_upper));
   }
   return candidates;
 }

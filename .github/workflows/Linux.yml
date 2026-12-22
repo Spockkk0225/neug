@@ -169,7 +169,12 @@ jobs:
             - '.github/actions/package-wheel/**'
             - '.github/actions/test-python/**'
           npm:
-            - 'tools/nodejs_bind/**'
+            - '.github/actions/checkout-nodejs-sdk/**'
+            - 'tools/CMakeLists.txt'
+            - 'include/neug/c/**'
+            - 'src/c_api/**'
+            - 'proto/error.proto'
+            - 'NEUG_VERSION'
             - '.github/actions/test-and-package-nodejs/**'
             - '.github/workflows/release.yml'
           java:
@@ -244,9 +249,14 @@ jobs:
       run: |
         python3 -m pip install pytest-cov coverage
 
+    - uses: ./.github/actions/checkout-nodejs-sdk
+
     - name: Install Node.js Dependencies
       shell: bash
-      run: npm install --prefix tools/nodejs_bind
+      run: |
+        node tools/nodejs_bind/scripts/check-version.js
+        node tools/nodejs_bind/scripts/generate_proto.js proto/error.proto
+        npm ci --prefix tools/nodejs_bind
 
     - name: Set ENABLE_GCOV
       if: inputs.coverage
@@ -351,7 +361,9 @@ jobs:
       uses: ./.github/actions/test-and-package-nodejs
       with:
         extensions: ${{ (inputs.extensions != '' || steps.changes.outputs.extension == 'true') && (inputs.extensions || fromJSON(needs.ci-plan.outputs.plan).extensions) || '' }}
-        package: ${{ contains(fromJSON(inputs.packages || '[]'), 'npm') || steps.changes.outputs.npm == 'true' }}
+        package: >-
+          ${{ contains(fromJSON(inputs.packages || '[]'), 'npm') ||
+              steps.changes.outputs.npm == 'true' }}
         artifact_platform: linux-${{ matrix.arch }}
         upload_artifacts: ${{ inputs.upload_artifacts }}
 

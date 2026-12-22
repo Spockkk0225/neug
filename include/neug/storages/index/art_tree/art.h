@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <limits>
 #include <shared_mutex>
 #include <span>
 #include "neug/storages/index/art_tree/art_key.h"
@@ -93,10 +94,11 @@ class NEUG_API ArtTree {
   // methods.
   bool Contains(const Value& key, index_id_t id) const;
   std::vector<index_id_t> Lookup(const Value& key) const;
-  std::vector<index_id_t> Range(const std::optional<Value>& lower,
-                                const std::optional<Value>& upper,
-                                bool lower_inclusive = true,
-                                bool upper_inclusive = true) const;
+  // Returns all matching IDs, or nullopt if traversal exceeds max_count.
+  std::optional<std::vector<index_id_t>> Range(
+      const std::optional<Value>& lower, const std::optional<Value>& upper,
+      bool lower_inclusive = true, bool upper_inclusive = true,
+      size_t max_count = std::numeric_limits<size_t>::max()) const;
 
   // Replace descriptor with the current ART checkpoint metadata on success.
   void Save(Checkpoint& checkpoint, ModuleDescriptor& descriptor) const;
@@ -156,16 +158,16 @@ class NEUG_API ArtTree {
 
   OptionalNodePtr FindEncodedKey(const ARTKey& key, bool inserting) const;
   vector<index_id_t> LookupEncodedUnlocked(const ARTKey& key) const;
-  bool FullScan(idx_t max_count, set<row_t>& row_ids) const;
+  bool FullScan(idx_t max_count, vector<index_id_t>& row_ids) const;
   bool SearchEqual(const ARTKey& key, idx_t max_count,
-                   set<row_t>& row_ids) const;
+                   vector<index_id_t>& row_ids) const;
   bool SearchGreater(const ARTKey& key, bool equal, idx_t max_count,
-                     set<row_t>& row_ids) const;
+                     vector<index_id_t>& row_ids) const;
   bool SearchLess(const ARTKey& upper_bound, bool equal, idx_t max_count,
-                  set<row_t>& row_ids) const;
+                  vector<index_id_t>& row_ids) const;
   bool SearchCloseRange(const ARTKey& lower_bound, const ARTKey& upper_bound,
                         bool left_equal, bool right_equal, idx_t max_count,
-                        set<row_t>& row_ids) const;
+                        vector<index_id_t>& row_ids) const;
 
   string ToStringInternal(bool display_ascii);
   void VerifyInternal();

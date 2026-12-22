@@ -35,9 +35,189 @@ from neug.proto.error_pb2 import ERR_QUERY_SYNTAX
 logger = logging.getLogger(__name__)
 
 
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_date_normalization_is_idempotent(tmp_path, checkpoint):
+    db = Database(str(tmp_path), mode="w", checkpoint_on_close=checkpoint)
+    conn = db.connect()
+    conn.execute(
+        "CREATE NODE TABLE Event(id INT64 PRIMARY KEY, raw DATETIME, day DATE)"
+    )
+    inputs = [
+        ("1970-01-01 12:00:00", datetime.datetime(1970, 1, 1)),
+        ("1970-01-01 13:00:00", datetime.datetime(1970, 1, 1)),
+        ("1969-12-31 23:59:59.999", datetime.datetime(1969, 12, 31)),
+        ("1970-01-01 07:59:59.999+08:00", datetime.datetime(1969, 12, 31)),
+        ("1600-02-29 13:00:00", datetime.datetime(1600, 2, 29)),
+        ("2999-01-01 13:00:00", datetime.datetime(2999, 1, 1)),
+    ]
+    parameter = "CAST(CAST($value, 'DATETIME'), 'DATE')"
+    for key, (raw, expected) in enumerate(inputs):
+        literal = f"CAST(CAST('{raw}', 'DATETIME'), 'DATE')"
+        assert list(
+            conn.execute(
+                f"RETURN {literal} = {parameter}, "
+                f"CAST({literal}, 'DATETIME'), CAST({parameter}, 'DATETIME'), "
+                f"CAST({literal} - {parameter}, 'INT64')",
+                parameters={"value": raw},
+            )
+        ) == [[True, expected, expected, 0]]
+        conn.execute(
+            f"CREATE (:Event {{id: $id, raw: CAST($value, 'DATETIME'), day: {parameter}}})",
+            parameters={"id": key, "value": raw},
+        )
+    assert list(
+        conn.execute(
+            "RETURN CAST(CAST('1970-01-01 13:00:00', 'DATETIME'), 'DATE') > "
+            "CAST(CAST('1970-01-01 12:00:00', 'DATETIME'), 'DATE')"
+        )
+    ) == [[False]]
+    assert list(
+        conn.execute(
+            "RETURN CAST(CAST(CAST('1970-01-02 13:00:00', 'DATETIME'), 'DATE') - "
+            "CAST(CAST('1970-01-01 12:00:00', 'DATETIME'), 'DATE'), 'INT64')"
+        )
+    ) == [[86400000]]
+
+    def check():
+        assert list(
+            conn.execute(
+                "MATCH (n:Event) RETURN n.id, CAST(n.day, 'DATETIME') ORDER BY n.id"
+            )
+        ) == [[key, expected] for key, (_, expected) in enumerate(inputs)]
+
+    check()
+    for _ in range(2):
+        conn.execute("MATCH (n:Event) SET n.day = CAST(n.raw, 'DATE')")
+        check()
+        conn.execute(
+            "MATCH (n:Event) SET n.day = CAST(CAST(n.day, 'DATETIME'), 'DATE')"
+        )
+        check()
+    conn.close()
+    db.close()
+    db = Database(str(tmp_path), mode="w", checkpoint_on_close=checkpoint)
+    conn = db.connect()
+    check()
+    conn.close()
+    db.close()
+
+
 def test_property_scans_preserve_label_ids(empty_db, check_label_hole_property_scans):
     _, conn = empty_db
     check_label_hole_property_scans(conn)
+
+
+@pytest.fixture
+def vertex_scan_items(empty_db):
+    _, conn = empty_db
+    conn.execute("CREATE NODE TABLE Item(id INT64 PRIMARY KEY, uri STRING)")
+    conn.execute(
+        "CREATE (:Item {id: 1, uri: ''}), (:Item {id: 2, uri: 'a猫'}), "
+        "(:Item {id: 3, uri: 'a猫b'}), (:Item {id: 4, uri: '猫a'})"
+    )
+    return conn
+
+
+@pytest.mark.parametrize(
+    "predicate,value,expected",
+    [
+        ("n.uri = $v", "a猫", [[2]]),
+        ("$v = n.uri", "a猫", [[2]]),
+        ("n.uri <> $v", "a猫", [[1], [3], [4]]),
+        ("$v <> n.uri", "a猫", [[1], [3], [4]]),
+        ("n.uri < $v", "a猫", [[1]]),
+        ("$v > n.uri", "a猫", [[1]]),
+        ("n.uri <= $v", "a猫", [[1], [2]]),
+        ("$v >= n.uri", "a猫", [[1], [2]]),
+        ("n.uri > $v", "a猫", [[3], [4]]),
+        ("$v < n.uri", "a猫", [[3], [4]]),
+        ("n.uri >= $v", "a猫", [[2], [3], [4]]),
+        ("$v <= n.uri", "a猫", [[2], [3], [4]]),
+        ("n.uri >= $lo AND n.uri < $hi", {"lo": "a猫", "hi": "猫a"}, [[2], [3]]),
+        ("n.uri < $hi AND n.uri >= $lo", {"lo": "a猫", "hi": "猫a"}, [[2], [3]]),
+        ("n.uri STARTS WITH $v", "猫", [[4]]),
+        ("n.uri ENDS WITH $v", "猫", [[2]]),
+        ("n.uri CONTAINS $v", "猫", [[2], [3], [4]]),
+        ("n.uri STARTS WITH $v", "", [[1], [2], [3], [4]]),
+        ("n.uri ENDS WITH $v", "", [[1], [2], [3], [4]]),
+        ("n.uri CONTAINS $v", "", [[1], [2], [3], [4]]),
+        ("n.uri STARTS WITH $v", "missing", []),
+        ("n.uri ENDS WITH $v", "missing", []),
+        ("n.uri CONTAINS $v", "missing", []),
+        ("n.uri = 'a猫'", {}, [[2]]),
+        ("'a猫' = n.uri", {}, [[2]]),
+        ("n.uri STARTS WITH '猫'", {}, [[4]]),
+        ("n.uri ENDS WITH '猫'", {}, [[2]]),
+        ("n.uri CONTAINS '猫'", {}, [[2], [3], [4]]),
+        ("n.uri CONTAINS ''", {}, [[1], [2], [3], [4]]),
+    ],
+)
+def test_vertex_scan_special_predicates(vertex_scan_items, predicate, value, expected):
+    query = f"MATCH (n:Item) WHERE {predicate} RETURN n.id ORDER BY n.id"
+    params = value if isinstance(value, dict) else {"v": value}
+    plan = vertex_scan_items.execute("PROFILE " + query, parameters=params)
+    assert list(plan) == expected
+    assert "ScanWithSPredOpr" in plan.get_profile_text()
+
+
+@pytest.mark.parametrize(
+    "predicate", ["$v STARTS WITH n.uri", "$v ENDS WITH n.uri", "$v CONTAINS n.uri"]
+)
+def test_vertex_scan_reversed_string_predicates(vertex_scan_items, predicate):
+    query = f"MATCH (n:Item) WHERE {predicate} RETURN n.id"
+    plan = vertex_scan_items.execute("PROFILE " + query, parameters={"v": "猫"})
+    assert list(plan) == [[1]]
+    assert "ScanWithGPredOpr" in plan.get_profile_text()
+
+
+@pytest.mark.parametrize(
+    "predicate,value,expected",
+    [
+        ("n.rank32 = $v", 2, [[2]]),
+        ("n.rank64 > $v", 3, [[4]]),
+        ("n.cost >= $v", 2.5, [[2], [3], [4]]),
+        ("$v > n.score", 2.25, [[1]]),
+        ("n.cost >= $v", float("nan"), []),
+        ("n.score <= $v", float("nan"), []),
+        ("n.cost >= $lo AND n.cost < $hi", {"lo": 2.5, "hi": 4.5}, [[2], [3]]),
+        ("n.cost >= $lo AND n.cost < $hi", {"lo": float("nan"), "hi": 4.5}, []),
+        ("n.active = $v", True, [[2], [4]]),
+        ("n.qty <= $v", 2, [[1], [2]]),
+        ("n.size64 = $v", 4294967299, [[3]]),
+        ("n.day < $v", datetime.date(2024, 1, 3), [[1], [2]]),
+        ("n.day <= $v", datetime.date(2024, 1, 2), [[1], [2]]),
+        ("n.day >= $v", datetime.date(2024, 1, 3), [[3], [4]]),
+        ("n.duration > $v", "2 days", [[3], [4]]),
+        ("n.stamp <= $v", datetime.datetime(2024, 1, 2), [[1], [2]]),
+        ("n.stamp >= $v", datetime.datetime(2024, 1, 4), [[4]]),
+        ("n.rank64 = 2", {}, [[2]]),
+        ("3 > n.rank64", {}, [[1], [2]]),
+        ("n.cost >= 2.5", {}, [[2], [3], [4]]),
+        ("n.active = true", {}, [[2], [4]]),
+        ("n.day <= date('2024-01-02')", {}, [[1], [2]]),
+        ("n.stamp >= datetime('2024-01-04')", {}, [[4]]),
+        ("n.duration > interval('2 days')", {}, [[3], [4]]),
+    ],
+)
+def test_vertex_scan_special_predicate_types(empty_db, predicate, value, expected):
+    _, conn = empty_db
+    conn.execute(
+        "CREATE NODE TABLE Item(id INT64 PRIMARY KEY, rank32 INT32, rank64 INT64, "
+        "cost DOUBLE, score FLOAT, active BOOLEAN, qty UINT32, size64 UINT64, "
+        "day DATE, duration INTERVAL, stamp DATETIME)"
+    )
+    for key in range(1, 5):
+        conn.execute(
+            f"CREATE (:Item {{id: {key}, rank32: {key}, rank64: {key}, "
+            f"cost: {key}.5, score: {key}.25, active: {key % 2 == 0}, "
+            f"qty: {key}, size64: {4294967296 + key}, day: date('2024-01-0{key}'), "
+            f"duration: interval('{key} days'), stamp: datetime('2024-01-0{key}')}})"
+        )
+    query = f"MATCH (n:Item) WHERE {predicate} RETURN n.id ORDER BY n.id"
+    params = value if isinstance(value, dict) else {"v": value}
+    plan = conn.execute("PROFILE " + query, parameters=params)
+    assert list(plan) == expected
+    assert "ScanWithSPredOpr" in plan.get_profile_text()
 
 
 def test_datetime_public_type_returns_python_datetime(empty_db):

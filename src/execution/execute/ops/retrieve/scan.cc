@@ -15,8 +15,8 @@
 
 #include "neug/execution/execute/ops/retrieve/scan.h"
 
+#include <algorithm>
 #include <optional>
-#include <set>
 #include <unordered_set>
 #include <utility>
 
@@ -26,8 +26,10 @@
 #include "neug/execution/execute/ops/retrieve/scan_utils.h"
 #include "neug/execution/expression/predicates.h"
 #include "neug/execution/utils/params.h"
+#include "neug/storages/index/index_query_params.h"
 #include "neug/storages/index/range_index.h"
 #include "neug/utils/property/types.h"
+#include "utf8proc_wrapper.h"
 
 namespace neug {
 namespace execution {
@@ -190,18 +192,24 @@ class ScanWithGPredOpr : public IOperator {
   std::unique_ptr<neug::execution::ExprBase> pred_;
 };
 
-class RangeIndexScanOpr : public IOperator {
+class PropertyIndexScanOpr : public IOperator {
+  using PropertyIndexScan = physical::Scan::PropertyIndexScan;
+
  public:
-  RangeIndexScanOpr(
-      const Schema& schema, ScanParams params, std::string index_name,
-      const google::protobuf::RepeatedPtrField<::common::Expression>&
-          predicates,
-      std::unique_ptr<ExprBase> pred)
+  PropertyIndexScanOpr(const Schema& schema, ScanParams params,
+                       const PropertyIndexScan& index,
+                       std::unique_ptr<ExprBase> pred,
+                       std::optional<SpecialPredicateConfig> fallback_config)
       : params_(std::move(params)),
-        index_name_(std::move(index_name)),
-        key_type_(
-            GetKeyType(schema, params_.tables.front(), predicates.Get(0))),
-        pred_(std::move(pred)) {
+        index_name_(index.index_name()),
+        index_type_(index.index_type()),
+        pred_(std::move(pred)),
+        fallback_config_(std::move(fallback_config)) {
+    const auto& predicates = index.predicates();
+    const auto& first = predicates.Get(0);
+    if (index_type_ == PropertyIndexScan::RANGE) {
+      key_type_ = GetKeyType(schema, params_.tables.front(), first);
+    }
     predicates_.reserve(predicates.size());
     for (const auto& expression : predicates) {
       predicates_.push_back(PreparePredicate(expression));
@@ -222,6 +230,12 @@ class RangeIndexScanOpr : public IOperator {
       if (matches.error().error_code() != StatusCode::ERR_NOT_FOUND) {
         return tl::unexpected(matches.error());
       }
+      if (fallback_config_) {
+        return ctx.apply_chunks([&](ContextChunk&& chunk) {
+          return Scan::scan_vertex_with_special_vertex_predicate(
+              std::move(chunk), graph, params_, *fallback_config_, params);
+        });
+      }
       return ctx.apply_chunks([&](ContextChunk&& chunk) {
         return Scan::scan_vertex(std::move(chunk), graph, params_,
                                  [&](label_t candidate_label, vid_t vid) {
@@ -233,7 +247,8 @@ class RangeIndexScanOpr : public IOperator {
 
     MSVertexColumnBuilder builder(label);
     builder.start_label(label);
-    for (auto vid : *matches) {
+    for (const auto& row : *matches) {
+      const auto vid = row.vid;
       if (!pred_ || filter(label, vid)) {
         builder.push_back_opt(vid);
       }
@@ -242,7 +257,10 @@ class RangeIndexScanOpr : public IOperator {
     return ctx;
   }
 
-  std::string get_operator_name() const override { return "RangeIndexScanOpr"; }
+  std::string get_operator_name() const override {
+    return index_type_ == PropertyIndexScan::TEXT ? "TextIndexScanOpr"
+                                                  : "RangeIndexScanOpr";
+  }
 
  private:
   struct IndexPredicate {
@@ -274,7 +292,7 @@ class RangeIndexScanOpr : public IOperator {
     auto bound = predicate.value->bind(nullptr, params);
     if (!bound) {
       RETURN_STATUS_ERROR(StatusCode::ERR_NOT_FOUND,
-                          "RANGE index bound is not available");
+                          "Index bound is not available");
     }
     return bound->Cast<RecordExprBase>().eval_record(DataChunk{}, 0);
   }
@@ -343,21 +361,66 @@ class RangeIndexScanOpr : public IOperator {
     }
   }
 
-  result<std::set<vid_t>> Search(const StorageReadInterface& reader,
-                                 const ParamsMap& params) const {
-    std::set<vid_t> matches;
+  result<std::vector<SearchResult>> Search(const StorageReadInterface& reader,
+                                           const ParamsMap& params) const {
+    std::vector<SearchResult> matches;
     auto collect = [&](IndexQueryParams& query) {
       auto rows = reader.IndexSearch(index_name_, query);
       if (!rows) {
         return rows.error();
       }
-      for (const auto& row : *rows) {
-        matches.insert(row.vid);
+      // Each predicate issues one search (including all IN keys). Reuse its
+      // result buffer instead of allocating a second ordered set of VIDs.
+      matches = std::move(*rows);
+      const auto by_vid = [](const auto& a, const auto& b) {
+        return a.vid < b.vid;
+      };
+      if (!std::is_sorted(matches.begin(), matches.end(), by_vid)) {
+        std::sort(matches.begin(), matches.end(), by_vid);
       }
+      matches.erase(std::unique(matches.begin(), matches.end(),
+                                [](const auto& a, const auto& b) {
+                                  return a.vid == b.vid;
+                                }),
+                    matches.end());
       return Status::OK();
     };
 
     const auto& first = predicates_.front();
+    // RANGE only accepts STARTS WITH here. TEXT accepts all three patterns.
+    if (first.compare == ::common::STARTSWITH ||
+        first.compare == ::common::ENDSWITH ||
+        first.compare == ::common::CONTAINS) {
+      GS_AUTO(value, EvalBound(first, params));
+      if (value.IsNull()) {
+        return matches;
+      }
+      if (index_type_ == PropertyIndexScan::TEXT) {
+        TextPatternParams query;
+        query.pattern = std::move(value);
+        RETURN_STATUS_ERROR_IF_NOT_OK(collect(query));
+        return matches;
+      }
+      if (value.type().id() != DataTypeId::kVarchar) {
+        RETURN_STATUS_ERROR(StatusCode::ERR_NOT_FOUND,
+                            "RANGE prefix is not a string");
+      }
+      const auto& text = StringValue::Get(value);
+      if (text.empty() ||
+          !utf8proc::Utf8Proc::isValid(text.data(), text.size())) {
+        RETURN_STATUS_ERROR(StatusCode::ERR_NOT_FOUND,
+                            "RANGE prefix requires a scan");
+      }
+      RangeQueryParams range;
+      range.lower = std::move(value);
+      if (auto upper = utf8proc::Utf8Proc::findNextLegalUtf8(
+              StringValue::Get(*range.lower))) {
+        range.upper = Value::STRING(*upper);
+        range.include_upper = false;
+      }
+      RETURN_STATUS_ERROR_IF_NOT_OK(collect(range));
+      return matches;
+    }
     if (first.compare == ::common::EQ) {
       GS_AUTO(value, EvalBound(first, params));
       if (!RangeIndex::IsOrdered(value)) {
@@ -368,7 +431,7 @@ class RangeIndexScanOpr : public IOperator {
         return matches;
       }
       SingleQueryParams point;
-      point.value = std::move(*key);
+      point.values.push_back(std::move(*key));
       RETURN_STATUS_ERROR_IF_NOT_OK(collect(point));
       return matches;
     }
@@ -381,18 +444,17 @@ class RangeIndexScanOpr : public IOperator {
       const auto& items = value.type().id() == DataTypeId::kArray
                               ? ArrayValue::GetChildren(value)
                               : ListValue::GetChildren(value);
-      std::set<Value> keys;
+      SingleQueryParams point;
       for (const auto& item : items) {
         if (!RangeIndex::IsOrdered(item)) {
           continue;
         }
         GS_AUTO(key, SafeCastValue(item));
-        if (key && keys.insert(*key).second) {
-          SingleQueryParams point;
-          point.value = std::move(*key);
-          RETURN_STATUS_ERROR_IF_NOT_OK(collect(point));
+        if (key) {
+          point.values.push_back(std::move(*key));
         }
       }
+      RETURN_STATUS_ERROR_IF_NOT_OK(collect(point));
       return matches;
     }
 
@@ -432,9 +494,11 @@ class RangeIndexScanOpr : public IOperator {
 
   ScanParams params_;
   std::string index_name_;
-  DataTypeId key_type_;
+  DataTypeId key_type_ = DataTypeId::kVarchar;
+  PropertyIndexScan::IndexType index_type_;
   std::vector<IndexPredicate> predicates_;
   std::unique_ptr<ExprBase> pred_;
+  std::optional<SpecialPredicateConfig> fallback_config_;
 };
 
 neug::result<OpBuildResultT> ScanOprBuilder::Build(
@@ -463,17 +527,23 @@ neug::result<OpBuildResultT> ScanOprBuilder::Build(
     scan_params.tables.emplace_back(table.id());
   }
 
-  if (const auto& range_index = scan_opr.range_index();
-      !range_index.index_name().empty() && !range_index.predicates().empty()) {
+  if (const auto& index = scan_opr.property_index();
+      !index.index_name().empty() && !index.predicates().empty()) {
+    std::optional<SpecialPredicateConfig> fallback_config;
+    SpecialPredicateConfig config;
+    if (scan_opr.params().has_predicate() &&
+        is_special_vertex_predicate(schema, scan_params.tables,
+                                    scan_opr.params().predicate(), config)) {
+      fallback_config = std::move(config);
+    }
     auto pred = scan_opr.params().has_predicate()
                     ? parse_expression(scan_opr.params().predicate(), ctx_meta,
                                        VarType::kVertex)
                     : nullptr;
-    return std::make_pair(
-        std::make_unique<RangeIndexScanOpr>(
-            schema, std::move(scan_params), range_index.index_name(),
-            range_index.predicates(), std::move(pred)),
-        ret_meta);
+    return std::make_pair(std::make_unique<PropertyIndexScanOpr>(
+                              schema, std::move(scan_params), index,
+                              std::move(pred), std::move(fallback_config)),
+                          ret_meta);
   }
 
   if (scan_opr.has_idx_predicate()) {
